@@ -6,12 +6,12 @@ import html
 import logging
 import traceback
 import threading
-import urllib.parse
 
 from webserver.i18n import _
 
 from webserver import loader
 from webserver.services import AsyncService
+from webserver.services.email_import_lib import split_host_port
 
 CONF = loader.get_settings()
 MAIL_SENDING_INTERVAL = 15 * 60  # 15 minutes
@@ -24,22 +24,10 @@ class MailService(AsyncService):
     _emails_to_notify: set[str] = set()
     _new_books_site_url = ""
 
-    @staticmethod
-    def _normalize_site_url(site_url: str) -> str:
-        if not site_url:
-            return ""
-        try:
-            parsed = urllib.parse.urlsplit(site_url.strip())
-            if not parsed.scheme or not parsed.netloc:
-                return ""
-            return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
-        except Exception:
-            return ""
-
     def _resolve_site_url(self, site_url: str = "") -> str:
-        # Prefer URL from request context; fallback to optional config keys.
-        for candidate in (site_url, CONF.get("site_url", ""), ""):
-            normalized = self._normalize_site_url(candidate)
+        # 管理员配置的 SITE_URL 优先，未配置时才用请求派生的地址
+        for candidate in (CONF.get("SITE_URL", ""), site_url, CONF.get("site_url", ""), ""):
+            normalized = loader.normalize_site_url(candidate)
             if normalized:
                 return normalized
         return ""
@@ -175,13 +163,11 @@ class MailService(AsyncService):
     def do_send_mail(self, sender, to, subject, body, attachment_data=None, attachment_name=None, **kwargs):
         from calibre.utils.smtp import sendmail
 
-        smtp_port = 465
+        smtp_port = int(kwargs.get("port") or CONF.get("smtp_port", 465) or 465)
         relay = kwargs.get("relay", CONF.get("smtp_server", ""))
-        if relay and ":" in relay:
-            host, _, port = relay.rpartition(":")
-            if port.isdigit() and (not relay.startswith("[") or host.endswith("]")):
-                relay = host
-                smtp_port = int(port)
+        if relay:
+            # 兼容旧配置把端口写在 smtp_server 里；新设置页已拆成独立端口。
+            relay, smtp_port = split_host_port(relay, smtp_port)
         username = kwargs.get("username", CONF["smtp_username"])
         password = kwargs.get("password", CONF["smtp_password"])
         enc = kwargs.get("encryption", CONF["smtp_encryption"])
@@ -216,6 +202,8 @@ class MailService(AsyncService):
             fdata = f.read()
 
         logging.info(f"Book {book['id']} read successfully, preparing email content")
+        site_url = self._resolve_site_url(site_url)
+        logging.info(f"[MAIL]send_book site_url={site_url}")
         mail_args = {
             "title": title,
             "site_url": site_url,

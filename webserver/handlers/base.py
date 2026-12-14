@@ -21,7 +21,13 @@ from sqlalchemy import inspect as sa_inspect
 from tornado import web
 from tornado.escape import utf8
 
-from webserver.i18n import _, choose_language, set_language
+from webserver.i18n import (
+    _,
+    choose_language,
+    normalize_language,
+    set_language,
+    SUPPORTED_LANGUAGES,
+)
 from webserver import loader, perf, site_time, utils
 from webserver.base import calibre_fast
 from webserver.base.book_data_cascade import cascade_delete_book_data
@@ -34,6 +40,7 @@ from webserver.services.resource_service import ResourceService
 from webserver.services.perf_monitor import PerfMonitor
 from webserver.services.book_access_service import BookAccessService
 from webserver.services.book_share_service import BookShareService
+from webserver.base.auth_security import audit_auth, login_rate_limiter, verify_dummy_password
 from webserver.models import Item, Message, Reader
 from webserver import constants
 from webserver.version import VERSION
@@ -52,6 +59,7 @@ LOGIN_GATE_ALLOW_EXACT = frozenset({
     "/login",
     "/logout",
     "/signup",
+    "/reset-password",
     "/welcome",
     "/install",
     "/starting",
@@ -60,7 +68,9 @@ LOGIN_GATE_ALLOW_EXACT = frozenset({
     "/api/user/sign_in",
     "/api/user/sign_up",
     "/api/user/reset",
+    "/api/user/reset/confirm",
     "/api/user/sign_out",
+    "/api/user/refresh",
     "/api/done",           # 社交登录 OAuth 回调（回调里才建立会话，必须先放行）
     "/api/access",
     "/api/admin/install",
@@ -99,6 +109,15 @@ LOGIN_GATE_ALLOW_SUFFIX = (
 # 会把有声书的书名/作者/简介匿名暴露，必须按普通页面拦掉。
 _PODCAST_PUBLIC_SEGMENTS = frozenset({"all", "book", "category", "tag", "author"})
 _PODCAST_TOKEN_RE = re.compile(r"^[A-Za-z0-9]+$")
+
+# 登录Cookies7天过期
+COOKIE_EXPIRE_SECONDS = max(24 * 3600, CONF.get("cookie_expire", 7 * 86400))
+
+# 长效 refresh cookie
+REFRESH_COOKIE_NAME = "rt"
+COOKIE_REFRESH_EXPIRE_DAYS = max(
+    1, int(CONF.get("cookie_refresh_expire", 30 * 86400)) // 86400
+)
 
 
 def _podcast_token_path(path):
@@ -403,9 +422,9 @@ class BaseHandler(web.RequestHandler):
                     return None
         return None
 
-    def set_secure_cookie(self, key, val):
+    def set_secure_cookie(self, key, val, **kwargs):
         self.cookies_cache[key] = val
-        super(BaseHandler, self).set_secure_cookie(key, val)
+        super(BaseHandler, self).set_secure_cookie(key, val, **kwargs)
         return None
 
     def head(self, *args, **kwargs):
@@ -498,34 +517,50 @@ class BaseHandler(web.RequestHandler):
 
     def invited_code_is_ok(self):
         t = self.get_secure_cookie("invited")
-        if t and int(float(t)) > int(time.time()) - 7 * 86400:
+        if t and int(float(t)) > int(time.time()) - COOKIE_EXPIRE_SECONDS:
             return True
         return False
+
+    def authenticate_basic(self, username, password, scope="device"):
+        ip = self.request.remote_ip
+        decision = login_rate_limiter.check(scope, username, ip)
+        if decision.blocked:
+            audit_auth("AUTH_RATE_LIMITED", scope, username, ip, retry_after=decision.retry_after)
+            return None
+        user = self.sqlite_session.query(Reader).filter(Reader.username == username).first()
+        if not user:
+            verify_dummy_password(password)
+            login_rate_limiter.record_failure(scope, username, ip)
+            audit_auth("AUTH_LOGIN_FAILED", scope, username, ip, reason="no_user")
+            return False
+        verified = user.verify_password(password)
+        if not verified.ok or not user.active or not user.can_login():
+            login_rate_limiter.record_failure(scope, username, ip)
+            audit_auth("AUTH_LOGIN_FAILED", scope, username, ip, user_id=user.id, reason="invalid_or_inactive")
+            return False
+        login_rate_limiter.record_success(scope, username, ip)
+        if verified.needs_upgrade:
+            user.upgrade_password(password)
+        audit_auth("AUTH_LOGIN_SUCCESS", scope, username, ip, user_id=user.id)
+        return user
 
     def process_auth_header(self):
         auth_header = self.request.headers.get("Authorization", "")
         if not auth_header.startswith("Basic "):
             return False
-        # 凭据是客户端可控的：base64 非法、非 UTF-8、缺冒号都会抛异常。
-        # 这里必须当成"认证失败"，否则畸形头会变成 500，OPDS 客户端也拿不到 401 挑战。
         try:
-            auth_decoded = base64.decodebytes(auth_header[6:].encode("ascii")).decode(
-                "UTF-8"
-            )
+            auth_decoded = base64.decodebytes(auth_header[6:].encode("ascii")).decode("UTF-8")
             username, password = auth_decoded.split(":", 1)
         except (ValueError, UnicodeDecodeError):
             logging.info("Malformed Basic authorization header ignored")
             return False
-        user = (
-            self.sqlite_session.query(Reader)
-            .filter(Reader.username == username)
-            .first()
-        )
+        user = self.authenticate_basic(username, password)
+        if user is None:
+            decision = login_rate_limiter.check("device", username, self.request.remote_ip)
+            self.set_status(429)
+            self.set_header("Retry-After", str(decision.retry_after or 1))
+            return False
         if not user:
-            return False
-        if user.get_secure_password(password) != str(user.password):
-            return False
-        if not user.active:
             return False
         self.mark_invited()
         self.login_user(user)
@@ -545,7 +580,7 @@ class BaseHandler(web.RequestHandler):
             .filter(Reader.podcast_token == token)
             .first()
         )
-        if not user or not user.active:
+        if not user or not user.active or not user.can_login():
             logging.warning("Not login yet")
             return False
         # 用 user_id()（只读 cookie）判断"是否已有网页会话"，不能读 self.current_user：
@@ -649,6 +684,8 @@ class BaseHandler(web.RequestHandler):
 
         - /api/* 回 200 {"err": "user.need_login"}：前端 $backend 有该错误的统一跳转；
         - /get/* 回 401：消费者是 <img>、EPUB 解包器、下载器，200 JSON 会被当成资源解析；
+          OPDS feed 里的封面/缩略图（带 from=opds）额外带 WWW-Authenticate，让会按 401
+          挑战重试的客户端用同一账号补图；普通 /get/* 不带挑战，避免网页 <img> 弹登录框；
         - OPDS 目录与 OPDS 下载直链回 401 + WWW-Authenticate：客户端靠这个头弹 Basic 认证，
           配了账号即可通过（process_auth_header 已把 Basic 凭据换成 current_user），否则必须
           登录。下载直链挂在 /api/book/ 下，必须排在 /api/ 那条之前判定，否则阅读器会收到
@@ -700,6 +737,11 @@ class BaseHandler(web.RequestHandler):
             self.set_status(200)
             raise web.Finish()
         if path.startswith("/get/"):
+            # OPDS feed 的封面/缩略图带 from=opds：回 401 时补上 Basic 挑战，客户端才会
+            # 用订阅时填的同一账号重试取图。普通 /get/* 保持无挑战的 401——浏览器对
+            # <img> 的 401 挑战会弹登录框，网页端不能受影响。
+            if self.get_argument("from", "") == "opds" and _SHARE_COVER_PATH_RE.match(path):
+                self.set_header("WWW-Authenticate", 'Basic realm="MyBooks"')
             self.set_status(401)
             raise web.Finish()
         # path 上面已归一化尾斜杠：/wap/ 会变成 /wap，所以必须同时覆盖无斜杠入口，
@@ -766,6 +808,10 @@ class BaseHandler(web.RequestHandler):
         self.should_be_logged_in()
 
     def set_i18n(self):
+        preferred = normalize_language(self.request.headers.get("X-MyBooks-Language", ""))
+        if preferred in SUPPORTED_LANGUAGES:
+            set_language(preferred)
+            return
         accept = self.request.headers.get("Accept-Language", "")
         site_lang = CONF.get("site_language", "")
         lang = choose_language(site_language=site_lang, accept_language=accept)
@@ -822,17 +868,37 @@ class BaseHandler(web.RequestHandler):
         login_time = self.get_secure_cookie("lt")
         if not login_time:
             login_time = self.get_secure_cookie_timestamp("user_id")
-        if not login_time or int(login_time) < int(time.time()) - 7 * 86400:
+        if not login_time or int(login_time) < int(time.time()) - COOKIE_EXPIRE_SECONDS:
             # Double check with user_id cookie, 飞牛应用中Docker登录会使用旧的lt cookie
             login_time = self.get_secure_cookie_timestamp("user_id")
-            if not login_time or int(login_time) < int(time.time()) - 7 * 86400:
+            if not login_time or int(login_time) < int(time.time()) - COOKIE_EXPIRE_SECONDS:
                 logging.info(
-                    "Login time cookie is missing or expired. login_time: %s",
-                    login_time,
+                    "Login time cookie is missing or expired. login_time: %s, expire_time: %d" % (
+                        login_time,
+                        COOKIE_EXPIRE_SECONDS,
+                    ),
                 )
                 return None
         uid = self.get_secure_cookie("user_id")
-        return int(uid) if uid and uid.isdigit() else None
+        if not uid or not uid.isdigit():
+            return None
+        version = self.get_secure_cookie("auth_version")
+        if version is None:
+            logging.info("Session auth_version cookie missing for user %s", uid)
+            return None
+        session = getattr(self, "sqlite_session", None)
+        if session is None:
+            return None
+        user = session.get(Reader, int(uid))
+        if not user or not user.is_active() or not user.can_login():
+            return None
+        try:
+            if int(version) != int(user.auth_version or 0):
+                logging.info("Session auth_version mismatch for user %s", uid)
+                return None
+        except (TypeError, ValueError):
+            return None
+        return int(uid)
 
     def is_guest(self):
         return self.current_user is None
@@ -850,7 +916,18 @@ class BaseHandler(web.RequestHandler):
 
         admin_id = self.get_secure_cookie("admin_id")
         if admin_id:
-            self.admin_user = self.sqlite_session.get(Reader, int(admin_id))
+            try:
+                admin_id_value = int(admin_id)
+            except (TypeError, ValueError):
+                admin_id_value = None
+            admin_user = self.sqlite_session.get(Reader, admin_id_value) if admin_id_value else None
+            admin_version = self.get_secure_cookie("admin_auth_version")
+            if admin_user and admin_user.is_admin() and admin_user.is_active() and admin_user.can_login() and admin_version is not None:
+                try:
+                    if int(admin_version) == int(admin_user.auth_version or 0):
+                        self.admin_user = admin_user
+                except (TypeError, ValueError):
+                    self.admin_user = None
         elif user and user.is_admin():
             self.admin_user = user
         return user
@@ -872,12 +949,62 @@ class BaseHandler(web.RequestHandler):
             return False
         return self.current_user.is_admin()
 
+    def _refresh_token_value(self, user):
+        fingerprint = hashlib.sha256(utf8(getattr(user, "password", "") or "")).hexdigest()[:16]
+        return "%d:%s:%s" % (user.id, int(getattr(user, "auth_version", 0) or 0), fingerprint)
+
+    def set_refresh_cookie(self, user):
+        self.set_secure_cookie(
+            REFRESH_COOKIE_NAME,
+            self._refresh_token_value(user),
+            expires_days=COOKIE_REFRESH_EXPIRE_DAYS,
+            httponly=True,
+            samesite="Lax",
+        )
+
+    def clear_refresh_cookie(self):
+        self.clear_cookie(REFRESH_COOKIE_NAME)
+
+    def user_from_refresh_cookie(self):
+        """只用 refresh cookie 解析用户（不依赖 user_id/lt 会话）。"""
+        # 直接调 Tornado 实现：本类覆写不接受 max_age_days。
+        raw = web.RequestHandler.get_secure_cookie(
+            self, REFRESH_COOKIE_NAME, max_age_days=COOKIE_REFRESH_EXPIRE_DAYS
+        )
+        if not raw:
+            return None
+        try:
+            value = utf8(raw).decode("utf-8")
+            parts = value.split(":")
+            uid = int(parts[0])
+            if len(parts) != 3:
+                return None
+        except (ValueError, TypeError, UnicodeDecodeError):
+            return None
+        user = self.sqlite_session.get(Reader, uid)
+        if not user or int(user.auth_version or 0) != int(parts[1]):
+            return None
+        if not hmac.compare_digest(self._refresh_token_value(user), value):
+            return None
+        return user
+
+    def refresh_login_user(self):
+        """用 refresh cookie 续期会话并轮换 refresh cookie，失败返回 None。"""
+        user = self.user_from_refresh_cookie()
+        if not user or not user.is_active() or not user.can_login():
+            return None
+        # persist=False：续期不该被当作一次新登录写 access_time / login_ip。
+        self.login_user(user, persist=False)
+        return user
+
     def login_user(self, user, persist=True, set_cookie=True):
         # set_cookie=False 用于 ?token= 这类"凭据即身份"的场景：token 会出现在 RSS URL、
         # 日志、Referer 里，绝不能因为它给客户端种下 7 天有效的整站会话 cookie。
         if set_cookie:
             self.set_secure_cookie("user_id", str(user.id))
+            self.set_secure_cookie("auth_version", str(int(getattr(user, "auth_version", 0) or 0)))
             self.set_secure_cookie("lt", str(int(time.time())))
+            self.set_refresh_cookie(user)
         if not persist:
             return
         logging.info(
@@ -2141,6 +2268,7 @@ class ListHandler(BaseHandler):
 
             if sort_fields == "id":
                 # 按照id从大到小排列（降序），直接对ids排序后再获取当前页
+                ids = sorted(ids, reverse=True)
                 books = await self.get_books_for_list_async(ids=ids[start : start + delta])
                 self.do_sort(books, "id", False)
             elif sort_fields == "title":

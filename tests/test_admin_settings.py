@@ -14,6 +14,7 @@ from unittest import mock
 
 from webserver.handlers import admin as admin_module
 from webserver.handlers.admin import AdminSettings
+from webserver.models import Reader
 
 
 class FakeHandler:
@@ -56,6 +57,65 @@ class TestAdminSettingsPost(unittest.TestCase):
         self.assertEqual("ok", rsp["err"])
         self.assertTrue(saved["ENABLE_GUEST_DOWNLOAD_QUOTA"])
         self.assertEqual(3, saved["GUEST_DOWNLOAD_QUOTA"])
+
+    def test_homepage_booklist_count_clamped(self):
+        rsp, saved = self.post({"HOMEPAGE_BOOKLIST_COUNT": 99})
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual(12, saved["HOMEPAGE_BOOKLIST_COUNT"])
+
+        # 旧缓存页/脚本传空串、null 或 bool 都按默认 2 处理
+        for empty in ("", None, True):
+            rsp, saved = self.post({"HOMEPAGE_BOOKLIST_COUNT": empty})
+            self.assertEqual("ok", rsp["err"])
+            self.assertEqual(2, saved["HOMEPAGE_BOOKLIST_COUNT"])
+
+        rsp, saved = self.post({"HOMEPAGE_BOOKLIST_COUNT": "oops"})
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual(2, saved["HOMEPAGE_BOOKLIST_COUNT"])
+
+        rsp, saved = self.post({"HOMEPAGE_BOOKLIST_COUNT": "5"})
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual(5, saved["HOMEPAGE_BOOKLIST_COUNT"])
+
+    def test_failed_save_rolls_back_booklist_count(self):
+        """写盘失败时 CONF 里的数量必须回滚，避免首页使用未持久化的值。"""
+        handler = FakeHandler({"HOMEPAGE_BOOKLIST_COUNT": 9})
+
+        def fake_save(self, args):
+            # 模拟 save_extra_settings 先更新 CONF、随后写盘失败
+            admin_module.CONF["HOMEPAGE_BOOKLIST_COUNT"] = 9
+            return {"err": "file.permission", "msg": "x"}
+
+        with mock.patch.dict(
+            admin_module.CONF, {"HOMEPAGE_BOOKLIST_COUNT": 2}, clear=False
+        ), mock.patch.object(
+            admin_module.SettingsSaver, "save_extra_settings", fake_save
+        ):
+            asyncio.run(AdminSettings.post(handler))
+            # 必须在 patch 块内断言，否则 patch 退出时会把 CONF 恢复成入场快照，
+            # 断言看到的是环境默认值而不是 handler 回滚结果（会变成假绿）。
+            self.assertEqual(2, admin_module.CONF["HOMEPAGE_BOOKLIST_COUNT"])
+
+        self.assertEqual("file.permission", handler.written["err"])
+
+    def test_restart_save_response_includes_normalized_count(self):
+        """需要重启的保存分支没有完整 rsp，也要回传夹紧后的数量供设置页回显。"""
+        handler = FakeHandler({"HOMEPAGE_BOOKLIST_COUNT": 99})
+
+        def fake_save(self, args):
+            # 模拟 save_extra_settings 已把（可能未夹紧的）值写进 CONF
+            admin_module.CONF["HOMEPAGE_BOOKLIST_COUNT"] = 99
+            return {"err": "ok", "msg": "need restart"}
+
+        with mock.patch.dict(
+            admin_module.CONF, {"HOMEPAGE_BOOKLIST_COUNT": 2}, clear=False
+        ), mock.patch.object(
+            admin_module.SettingsSaver, "save_extra_settings", fake_save
+        ):
+            asyncio.run(AdminSettings.post(handler))
+
+        self.assertEqual("ok", handler.written["err"])
+        self.assertEqual(12, handler.written["rsp"]["HOMEPAGE_BOOKLIST_COUNT"])
 
     def test_site_url_normalized(self):
         """尾部斜杠必须剥掉，否则前端会拼出 https://host//s/<token>。"""
@@ -178,6 +238,177 @@ class TestAdminSettingsPost(unittest.TestCase):
         self.assertEqual("ok", rsp["err"])
         self.assertIn("OPDS_ALLOW_ANONYMOUS", saved)
 
+    def test_email_import_settings_are_normalized(self):
+        rsp, saved = self.post({
+            "EMAIL_IMPORT_EXT_WHITELIST": "EPUB, pdf; bad*ext",
+            "EMAIL_IMPORT_MAX_SIZE_MB": "0",
+            "EMAIL_IMPORT_MAX_PER_MESSAGE": "0",
+            "EMAIL_IMPORT_AFTER_PROCESS": "bad",
+            "EMAIL_IMPORT_IMAP_SECURITY": "tls",
+            "EMAIL_IMPORT_IMAP_SERVER": "  imap.example.com:993  ",
+        })
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual(["epub", "pdf"], saved["EMAIL_IMPORT_EXT_WHITELIST"])
+        self.assertEqual(1, saved["EMAIL_IMPORT_MAX_SIZE_MB"])
+        self.assertEqual(1, saved["EMAIL_IMPORT_MAX_PER_MESSAGE"])
+        self.assertEqual("mark_read", saved["EMAIL_IMPORT_AFTER_PROCESS"])
+        self.assertEqual("TLS", saved["EMAIL_IMPORT_IMAP_SECURITY"])
+        self.assertEqual("imap.example.com", saved["EMAIL_IMPORT_IMAP_SERVER"])
+        self.assertEqual(993, saved["EMAIL_IMPORT_IMAP_PORT"])
+
+    def test_mail_server_ports_are_split_from_legacy_addresses(self):
+        rsp, saved = self.post({
+            "smtp_server": "smtp.126.com:2525",
+            "EMAIL_IMPORT_IMAP_SERVER": "imap.qq.com：143",
+        })
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual("smtp.126.com", saved["smtp_server"])
+        self.assertEqual(2525, saved["smtp_port"])
+        self.assertEqual("imap.qq.com", saved["EMAIL_IMPORT_IMAP_SERVER"])
+        self.assertEqual(143, saved["EMAIL_IMPORT_IMAP_PORT"])
+
+    def test_empty_or_invalid_ports_fall_back_instead_of_raising(self):
+        """number 输入框清空后 payload 是空串：保存必须成功并回退到默认端口。"""
+        rsp, saved = self.post({
+            "smtp_server": "smtp.126.com",
+            "smtp_port": "",
+            "EMAIL_IMPORT_IMAP_SERVER": "imap.126.com",
+            "EMAIL_IMPORT_IMAP_PORT": "abc",
+        })
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual(465, saved["smtp_port"])
+        self.assertEqual(993, saved["EMAIL_IMPORT_IMAP_PORT"])
+
+    def test_attachment_size_limit_is_capped_to_message_hard_limit(self):
+        rsp, saved = self.post({"EMAIL_IMPORT_MAX_SIZE_MB": 4096})
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual(185, saved["EMAIL_IMPORT_MAX_SIZE_MB"])
+
+    def test_email_import_bool_and_move_folder_are_normalized(self):
+        rsp, saved = self.post({
+            "ENABLE_EMAIL_IMPORT": "false",
+            "EMAIL_IMPORT_AFTER_PROCESS": "move",
+            "EMAIL_IMPORT_MOVE_FOLDER": "   ",
+        })
+        self.assertEqual("ok", rsp["err"])
+        # 旧缓存页/脚本传字符串 "false" 时不能落成 True。
+        self.assertFalse(saved["ENABLE_EMAIL_IMPORT"])
+        self.assertEqual("MyBooks-Processed", saved["EMAIL_IMPORT_MOVE_FOLDER"])
+
+    def test_email_import_hidden_limits_are_not_persisted(self):
+        """单轮封数/待审条数只保留内部默认，设置页 API 不能改。"""
+        rsp, saved = self.post({
+            "EMAIL_IMPORT_MAX_PER_CYCLE": 1,
+            "EMAIL_IMPORT_MAX_PENDING_ITEMS": 1,
+            "EMAIL_IMPORT_QUARANTINE_PATH": "/tmp/inbox",
+        })
+        self.assertEqual("ok", rsp["err"])
+        self.assertNotIn("EMAIL_IMPORT_MAX_PER_CYCLE", saved)
+        self.assertNotIn("EMAIL_IMPORT_MAX_PENDING_ITEMS", saved)
+        self.assertNotIn("EMAIL_IMPORT_QUARANTINE_PATH", saved)
+
+    def test_new_user_permission_defaults_saved_as_bool(self):
+        rsp, saved = self.post({
+            "NEW_USER_PERMISSION_LOGIN": True,
+            "NEW_USER_PERMISSION_READ": True,
+            "NEW_USER_PERMISSION_DOWNLOAD": True,
+            "NEW_USER_PERMISSION_UPLOAD": False,
+            "NEW_USER_PERMISSION_EDIT": "false",
+            "NEW_USER_PERMISSION_DELETE": False,
+            "NEW_USER_PERMISSION_PUSH": False,
+        })
+        self.assertEqual("ok", rsp["err"])
+        self.assertIs(True, saved["NEW_USER_PERMISSION_LOGIN"])
+        self.assertIs(True, saved["NEW_USER_PERMISSION_READ"])
+        self.assertIs(True, saved["NEW_USER_PERMISSION_DOWNLOAD"])
+        self.assertIs(False, saved["NEW_USER_PERMISSION_UPLOAD"])
+        # 手写字串不能被当成真值，否则升级后权限会被悄悄放开
+        self.assertIs(False, saved["NEW_USER_PERMISSION_EDIT"])
+        self.assertIs(False, saved["NEW_USER_PERMISSION_DELETE"])
+        self.assertIs(False, saved["NEW_USER_PERMISSION_PUSH"])
+
+    def test_new_user_permission_defaults_kept_when_absent(self):
+        """旧版缓存前端不带新键时，落盘参数里必须补回当前值而不是丢掉。"""
+        with mock.patch.dict(
+            admin_module.CONF,
+            {
+                "NEW_USER_PERMISSION_READ": False,
+                "NEW_USER_PERMISSION_EDIT": True,
+            },
+        ):
+            rsp, saved = self.post({"site_title": "abc"})
+        self.assertEqual("ok", rsp["err"])
+        self.assertIs(False, saved["NEW_USER_PERMISSION_READ"])
+        self.assertIs(True, saved["NEW_USER_PERMISSION_EDIT"])
+
+    def test_legacy_group_switch_translated_for_old_clients(self):
+        """升级后仍按旧键调 API 的客户端：只 POST 旧开关也要作用到逐项默认值。"""
+        rsp, saved = self.post({
+            "ALLOW_NEW_USER_MANAGE_BOOK": False,
+            "ALLOW_NEW_USER_PUSH_BOOK": False,
+        })
+        self.assertEqual("ok", rsp["err"])
+        for key in (
+            "NEW_USER_PERMISSION_UPLOAD",
+            "NEW_USER_PERMISSION_DOWNLOAD",
+            "NEW_USER_PERMISSION_EDIT",
+            "NEW_USER_PERMISSION_DELETE",
+            "NEW_USER_PERMISSION_PUSH",
+        ):
+            self.assertIs(False, saved[key], key)
+        self.assertIs(True, saved["NEW_USER_PERMISSION_READ"])
+        # 旧键仍要落盘，降级/旧脚本读取时不至于丢配置
+        self.assertIs(False, saved["ALLOW_NEW_USER_MANAGE_BOOK"])
+        self.assertIs(False, saved["ALLOW_NEW_USER_PUSH_BOOK"])
+
+    def test_stale_tab_echo_still_translates_legacy_change(self):
+        """旧页签升级后会带新后端回显的逐项键：改旧开关时未改动的项要跟随翻译。"""
+        echo = {
+            "ALLOW_NEW_USER_MANAGE_BOOK": True,
+            "NEW_USER_PERMISSION_UPLOAD": True,
+            "NEW_USER_PERMISSION_DOWNLOAD": True,
+            "NEW_USER_PERMISSION_EDIT": True,
+            "NEW_USER_PERMISSION_DELETE": True,
+        }
+        with mock.patch.dict(admin_module.CONF, echo):
+            rsp, saved = self.post(
+                dict(echo, ALLOW_NEW_USER_MANAGE_BOOK=False)
+            )
+        self.assertEqual("ok", rsp["err"])
+        for key in (
+            "NEW_USER_PERMISSION_UPLOAD",
+            "NEW_USER_PERMISSION_DOWNLOAD",
+            "NEW_USER_PERMISSION_EDIT",
+            "NEW_USER_PERMISSION_DELETE",
+        ):
+            self.assertIs(False, saved[key], key)
+
+    def test_new_page_change_not_overridden_by_unchanged_legacy_switch(self):
+        """新页面只改逐项键、旧键原样回显时，逐项键不能被旧开关翻译覆盖。"""
+        with mock.patch.dict(
+            admin_module.CONF,
+            {
+                "ALLOW_NEW_USER_MANAGE_BOOK": True,
+                "NEW_USER_PERMISSION_UPLOAD": True,
+                "NEW_USER_PERMISSION_EDIT": True,
+            },
+        ):
+            rsp, saved = self.post({
+                "ALLOW_NEW_USER_MANAGE_BOOK": True,
+                "NEW_USER_PERMISSION_UPLOAD": True,
+                "NEW_USER_PERMISSION_EDIT": False,
+            })
+        self.assertEqual("ok", rsp["err"])
+        self.assertIs(False, saved["NEW_USER_PERMISSION_EDIT"])
+        self.assertIs(True, saved["NEW_USER_PERMISSION_UPLOAD"])
+
+    def test_permission_keys_are_persistable(self):
+        """新增逐项键必须同时进设置页白名单，否则保存时会被 dumpfile 丢掉。"""
+        from webserver.base.setting_saver import ADMIN_SETTING_KEYS
+
+        for key in Reader.SIGNUP_PERMISSION_KEYS:
+            self.assertIn(key, ADMIN_SETTING_KEYS, key)
+
 
 class TestAdminSettingsGet(unittest.TestCase):
     """GET /api/admin/settings 的首页配置必须与 /api/homepage 渲染口径一致。"""
@@ -191,6 +422,19 @@ class TestAdminSettingsGet(unittest.TestCase):
             asyncio.run(AdminSettings.get(handler))
         return handler.written
 
+    def test_legacy_mail_ports_are_split_for_the_settings_form(self):
+        rsp = self.get({
+            "smtp_server": "smtp.126.com:2525",
+            "smtp_port": 465,
+            "EMAIL_IMPORT_IMAP_SERVER": "imap.qq.com：143",
+            "EMAIL_IMPORT_IMAP_PORT": 993,
+        })
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual("smtp.126.com", rsp["settings"]["smtp_server"])
+        self.assertEqual(2525, rsp["settings"]["smtp_port"])
+        self.assertEqual("imap.qq.com", rsp["settings"]["EMAIL_IMPORT_IMAP_SERVER"])
+        self.assertEqual(143, rsp["settings"]["EMAIL_IMPORT_IMAP_PORT"])
+
     def test_corrupted_homepage_config_falls_back_like_rendering(self):
         """auto.py 手改成字符串时，设置页不能显示"全部可见"（否则保存一次就改写首页）。"""
         rsp = self.get({"HOMEPAGE_CONFIG": "oops", "ENABLE_HOMEPAGE_BOOKLISTS": False})
@@ -199,6 +443,16 @@ class TestAdminSettingsGet(unittest.TestCase):
             rsp["settings"]["HOMEPAGE_CONFIG"]["hidden"],
             ["index.booklistRecommendation"],
         )
+
+    def test_booklist_count_echoes_effective_value(self):
+        """设置页要显示真正生效的夹紧值，而不是 auto.py 里的越界/脏值。"""
+        rsp = self.get({"HOMEPAGE_BOOKLIST_COUNT": 99})
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual(12, rsp["settings"]["HOMEPAGE_BOOKLIST_COUNT"])
+
+        rsp = self.get({"HOMEPAGE_BOOKLIST_COUNT": None})
+        self.assertEqual("ok", rsp["err"])
+        self.assertEqual(2, rsp["settings"]["HOMEPAGE_BOOKLIST_COUNT"])
 
 
 if __name__ == "__main__":

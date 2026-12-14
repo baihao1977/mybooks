@@ -8,6 +8,7 @@ from webserver.base.homepage import (
     BUILTIN_SECTIONS,
     MAX_CUSTOM_CARDS,
     default_homepage,
+    get_homepage_booklist_count,
     homepage_from_legacy,
     normalize_homepage,
 )
@@ -90,6 +91,36 @@ class TestHomepageConfig(unittest.TestCase):
         self.assertEqual(config["custom"][1]["limit"], 24)
         self.assertEqual(config["custom"][2]["value"], "")
 
+    def test_keyword_card_normalization(self):
+        config = normalize_homepage(
+            {
+                "custom": [
+                    {
+                        "id": "k1",
+                        "type": "keyword",
+                        "value": "  三体 黑暗  ",
+                        "match": "ALL",
+                        "sort": "new",
+                        "limit": 24,
+                    },
+                    {"id": "k2", "type": "keyword", "value": "x", "match": "weird"},
+                    {"id": "a1", "type": "author", "value": "x", "match": "all"},
+                ]
+            }
+        )
+        cards = config["custom"]
+        self.assertEqual(cards[0]["type"], "keyword")
+        self.assertEqual(cards[0]["value"], "三体 黑暗")
+        self.assertEqual(cards[0]["match"], "all")
+        self.assertEqual(cards[1]["match"], "any")
+        self.assertNotIn("match", cards[2])
+
+    def test_keyword_default_sort(self):
+        config = normalize_homepage(
+            {"custom": [{"id": "k1", "type": "keyword", "value": "三体"}]}
+        )
+        self.assertEqual(config["custom"][0]["sort"], "new")
+
     def test_custom_card_limit(self):
         cards = [
             {"id": "c%d" % i, "type": "author", "value": "a%d" % i}
@@ -126,6 +157,39 @@ class TestHomepageConfig(unittest.TestCase):
     def test_legacy_defaults_hide_booklists(self):
         config = homepage_from_legacy({})
         self.assertEqual(config["hidden"], ["index.booklistRecommendation"])
+
+    def test_booklist_count_clamped(self):
+        """首页书单推荐数量：默认 2，限制在 1..12，脏值回落默认。"""
+        self.assertEqual(get_homepage_booklist_count({}), 2)
+        self.assertEqual(get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": 5}), 5)
+        self.assertEqual(get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": 0}), 1)
+        self.assertEqual(get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": 99}), 12)
+        self.assertEqual(
+            get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": "oops"}), 2
+        )
+        self.assertEqual(
+            get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": None}), 2
+        )
+        self.assertEqual(
+            get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": float("inf")}), 2
+        )
+        self.assertEqual(
+            get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": float("nan")}), 2
+        )
+        # 有限小数不做静默截断；整数值的浮点仍可用（JSON 数字可能带 .0）
+        self.assertEqual(
+            get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": 3.9}), 2
+        )
+        self.assertEqual(
+            get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": 3.0}), 3
+        )
+        self.assertEqual(
+            get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": -5}), 1
+        )
+        # bool 是 int 的子类，但不能被当成 1
+        self.assertEqual(
+            get_homepage_booklist_count({"HOMEPAGE_BOOKLIST_COUNT": True}), 2
+        )
 
 
 class TestGetHomepageConfig(unittest.TestCase):

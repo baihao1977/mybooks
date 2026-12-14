@@ -1,8 +1,8 @@
 <template>
-    <v-row justify=center class='fill-center'>
-      <v-col xs=12 sm=8 md=4>
+    <v-row justify="center" align="center" class="logout-page">
+      <v-col cols="12" sm="8" md="4">
         <v-card class="elevation-12">
-            <v-toolbar dark color="blue-grey">
+            <v-toolbar dark color="blue-grey" class="logout-toolbar" height="42">
                 <v-toolbar-title></v-toolbar-title>
             </v-toolbar>
             <v-card-text>
@@ -16,8 +16,8 @@
                 <v-spacer></v-spacer>
             </v-card-actions>
         </v-card>
-          </v-col>
-        </v-row>
+      </v-col>
+    </v-row>
 </template>
 
 <script>
@@ -53,4 +53,16 @@ export default {
     },
 }
 </script>
+
+<style>
+.logout-page {
+    min-height: calc(100vh - 24px);
+}
+.v-application .v-toolbar.logout-toolbar,
+.v-application .v-toolbar.logout-toolbar > .v-toolbar__content {
+    border-bottom-left-radius: 0px !important;
+    border-bottom-right-radius: 0px !important;
+    overflow: hidden;
+}
+</style>
 

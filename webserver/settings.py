@@ -39,8 +39,8 @@ settings = {
     # 管理员配置的「网站默认访问链接」。留空时分享链接、二维码、OPDS/WebDAV 说明页
     # 与 Podcast 订阅链接使用当前访问地址；反代或内网访问下想让对外域名出现在这些
     # 链接里时填写（不含结尾斜杠）。
-    # 注意与每请求被 set_hosts() 覆盖的小写 "site_url" 是两套概念：那个仍供邮件、
-    # 头像、磁盘扫描等用请求派生的地址，本键只喂需要稳定对外域名的链接。
+    # 注意与每请求被 set_hosts() 覆盖的小写 "site_url" 是两套概念：本键配置后用于对外
+    # 链接与邮件里的访问地址；小写键仍供头像、磁盘扫描等用请求派生地址。
     "SITE_URL"      : "",
     "ssl_crt_file"  : "/data/books/ssl/ssl.crt",
     "ssl_key_file"  : "/data/books/ssl/ssl.key",
@@ -96,6 +96,7 @@ settings = {
     "ALLOW_GUEST_UPLOAD": False,
     "AI_ENABLED": False,
     "AI_MODEL": "deepseek-chat",
+    "AI_FILL_PROMPT": "",
     "AI_MCP_TOKEN": "",
     "AI_DEEPSEEK_API_KEY": "",
     "AI_API_URL": "https://api.deepseek.com",
@@ -220,6 +221,8 @@ settings = {
     "ENABLE_HOMEPAGE_READING_STATS": True,
     "ENABLE_HOMEPAGE_READING_BOOKS": True,
     "ENABLE_HOMEPAGE_BOOKLISTS": False,
+    # 首页「书单推荐」最多展示几个（置顶优先，含置顶在内），1..12
+    "HOMEPAGE_BOOKLIST_COUNT": 2,
     # 首页动效总开关（2026-10-26 起取代原「书单封面自动滚动」ENABLE_BOOKLIST_COVER_SCROLL，
     # 书单滚动并入此开关统一管理）：开启时首页播放区块/封面进场动画、「换一批」换书过渡、
     # 封面加载淡入与书单封面自动滚动；关闭后首页保持静止（各区块直接呈现终态，
@@ -229,6 +232,15 @@ settings = {
     "HOMEPAGE_CONFIG": {},
     "ALLOW_NEW_USER_MANAGE_BOOK": True,
     "ALLOW_NEW_USER_PUSH_BOOK": True,
+    # 新注册用户的逐项默认权限（False = 不给该权限）。旧的书籍管理/推送两个
+    # 粗粒度开关仍兼容：逐项键没显式配置时按旧开关回退（见 loader 的迁移）。
+    "NEW_USER_PERMISSION_LOGIN": True,
+    "NEW_USER_PERMISSION_UPLOAD": True,
+    "NEW_USER_PERMISSION_DOWNLOAD": True,
+    "NEW_USER_PERMISSION_EDIT": True,
+    "NEW_USER_PERMISSION_DELETE": True,
+    "NEW_USER_PERMISSION_PUSH": True,
+    "NEW_USER_PERMISSION_READ": True,
     "ENABLE_AUTO_NEW_USER_APPROVAL": False,
     "ALLOW_READ_RANGE_SETTING": False,
     # 新用户默认的阅读范围：mode 0=全部可见 1=白名单(仅可见) 2=黑名单(不可见)
@@ -244,6 +256,24 @@ settings = {
     "ENABLE_SERVER_FILE_IMPORT": False,
     "UPLOAD_IGNORE_TITLE_CHECKING": False,
     "BATCH_ADD_IN_FORCE": False,
+
+    # 邮箱收书：IMAP 轮询收附件，全部进「待审核入库」，管理员确认后才入库。
+    "ENABLE_EMAIL_IMPORT": False,
+    "EMAIL_IMPORT_IMAP_SERVER": "",
+    "EMAIL_IMPORT_IMAP_PORT": 993,
+    "EMAIL_IMPORT_IMAP_SECURITY": "SSL",
+    "EMAIL_IMPORT_POLL_INTERVAL": 300,
+    "EMAIL_IMPORT_EXT_WHITELIST": ["epub", "pdf", "mobi", "azw3", "azw", "txt"],
+    # 单附件 100MB、单轮 20 封、待审 200 条不在设置页开放；
+    # 单邮件附件数仍在设置页，默认 50。
+    "EMAIL_IMPORT_MAX_SIZE_MB": 100,
+    "EMAIL_IMPORT_MAX_PER_MESSAGE": 50,
+    "EMAIL_IMPORT_MAX_PER_CYCLE": 20,
+    "EMAIL_IMPORT_MAX_PENDING_ITEMS": 200,
+    "EMAIL_IMPORT_MAX_QUARANTINE_MB": 2048,
+    "EMAIL_IMPORT_RETENTION_DAYS": 7,
+    "EMAIL_IMPORT_AFTER_PROCESS": "mark_read",
+    "EMAIL_IMPORT_MOVE_FOLDER": "MyBooks-Processed",
 
     "PDF_TILE_WITH_FILE_NAME": False,
 
@@ -276,7 +306,8 @@ settings = {
 
     # See: http://service.mail.qq.com/cgi-bin/help?subtype=1&&no=1001256&&id=28
     'smtp_server'       : "smtp.126.com",
-    'smtp_encryption'   : "TLS",
+    'smtp_port'         : 465,
+    'smtp_encryption'   : "SSL",
     'smtp_username'     : "sender@126.com",
     'smtp_password'     : "password",
     'douban_apikey'     : "0df993c66c0c636e29ecbb5344252a4a",
@@ -344,7 +375,10 @@ Hi, %(username)s！
     'RESET_MAIL_CONTENT': '''
 Hi, %(username)s！
 
-你刚刚在网站上提交了密码重置，请妥善保存你的新密码: %(password)s
+你刚刚在网站上提交了密码重置，请在 30 分钟内打开以下链接设置新密码：
+%(reset_link)s
+
+如果这不是你本人的操作，请忽略这封邮件，原密码不会改变。
 ''',
     'NEW_BOOK_MAIL_TITLE': '',
     'NWE_BOOK_MAIL_HEADER': ''

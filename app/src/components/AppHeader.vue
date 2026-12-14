@@ -60,7 +60,7 @@
                                 @click="link.action ? handleLinkAction(link.action) : undefined"
                             >
                                 <v-list-item-action class="mt-1 mb-1 mr-2" dense>
-                                    <img v-if="link.favicon" :src="link.favicon" class="friend-favicon" @error="$event.target.style.display='none'" />
+                                    <img v-if="link.favicon" :src="link.favicon" alt="" class="friend-favicon" @error="$event.target.style.display='none'" />
                                     <v-icon v-else class="pa-0 ma-0" :class="iconClass(link)" :color="iconColor(link)">{{ link.icon }}</v-icon>
                                 </v-list-item-action>
                                 <v-list-item-content>
@@ -289,12 +289,33 @@
 
             <v-btn v-else icon class="d-flex d-sm-none" :aria-label="$t('appHeader.search')" @click="btn_search = !btn_search"> <v-icon>mdi-magnify</v-icon> </v-btn>
 
+            <v-menu v-model="languageMenu" offset-y bottom left :nudge-bottom="6">
+                <template v-slot:activator="{ on, attrs }">
+                    <v-btn icon class="mx-1" v-bind="attrs" v-on="on" :title="$t('language.menuTitle')">
+                        <v-icon>mdi-translate</v-icon>
+                    </v-btn>
+                </template>
+                <v-sheet class="language-menu">
+                    <v-list dense class="language-menu__list">
+                        <v-list-item
+                            v-for="opt in languageOptions"
+                            :key="opt.value"
+                            class="language-menu__item"
+                            :class="{ 'language-menu__item--active': selectedLanguage === opt.value }"
+                            @click="changeLanguage(opt.value)"
+                        >
+                            <v-list-item-title class="language-menu__label">{{ opt.label }}</v-list-item-title>
+                        </v-list-item>
+                    </v-list>
+                </v-sheet>
+            </v-menu>
+
             <appearance-menu />
 
             <template v-if="err == 'ok' && user.is_login">
                 <v-menu offset-y right :close-on-content-click="false" v-if="runningTasks.length > 0">
                     <template v-slot:activator="{ on }">
-                        <v-btn v-on="on" icon class="mr-2" width="48px" height="48px" :aria-label="$t('appHeader.backgroundTasks')">
+                        <v-btn v-on="on" icon class="mx-2" width="48px" height="48px" :aria-label="$t('appHeader.backgroundTasks')">
                             <v-img src="/icons/running.svg" style="margin:8px 8px;" width="32px" height="32px"></v-img>
                         </v-btn>
                     </template>
@@ -332,7 +353,7 @@
 
                 <v-menu offset-y right :close-on-content-click="false" v-if="messages.length > 0">
                     <template v-slot:activator="{ on }">
-                        <v-btn v-on="on" icon color="yellow" :aria-label="$t('appHeader.message_notification')">
+                        <v-btn v-on="on" icon color="yellow" class="mx-1" :aria-label="$t('appHeader.message_notification')">
                             <v-badge color="red" class="blink" :content="unreadCount > 99 ? '...' : String(unreadCount)" overlap>
                                 <v-icon>mdi-bell</v-icon>
                             </v-badge>
@@ -370,7 +391,7 @@
                     </v-card>
                 </v-menu>
 
-                <v-btn icon v-if="user.is_login" :to="'/logout'" :title="$t('appHeader.logout')">
+                <v-btn icon v-if="user.is_login" :to="'/logout'" class="mx-1" :title="$t('appHeader.logout')">
                     <v-icon>mdi-logout</v-icon>
                 </v-btn>
 
@@ -452,17 +473,28 @@
             ></v-textarea>
         </AppDialog>
 
-        <ai-chat-dialog v-if="moduleOn('ai')" v-model="ai_enabled" :title-dark="navIsDark" @thinking="ai_thinking = $event" />
+        <ai-chat-dialog v-if="moduleOn('ai') && aiLoaded" v-model="ai_enabled" :title-dark="navIsDark" @thinking="ai_thinking = $event" />
     </div>
 </template>
 
 <script>
 import AppearanceMenu from "~/components/AppearanceMenu.vue";
-import AiChatDialog from "~/components/AiChatDialog.vue";
 import { isLightBackground, resolveBrandColor, unifiedIconColor } from "~/utils/appearance";
+import {
+    FOLLOW_SYSTEM,
+    LOCALE_OPTIONS,
+    normalizePreference,
+    readCachedLanguage,
+    resolveLocale,
+    writeCachedLanguage,
+} from "~/utils/locale";
 
 export default {
-    components: { AppearanceMenu, AiChatDialog },
+    components: {
+        AppearanceMenu,
+        // AI 弹窗会带上 markdown 解析器，首次打开时再加载
+        AiChatDialog: () => import("~/components/AiChatDialog.vue"),
+    },
     data() {
         let sidebar = false;
         let miniVariant = false;
@@ -505,7 +537,10 @@ export default {
         isFocused: false,
         isMobileFocused: false,
         ai_enabled: false,
+        aiLoaded: false,
         ai_thinking: false,
+        languageMenu: false,
+        languagePref: readCachedLanguage(),
         user: { is_login: false },
         sys: {
             books: 0,
@@ -568,6 +603,20 @@ export default {
         unifiedIconActive() {
             return Boolean(unifiedIconColor(this.appearanceSettings));
         },
+        languageOptions() {
+            return LOCALE_OPTIONS.map((item) => ({
+                value: item.value,
+                label: this.$t(item.label),
+            }));
+        },
+        selectedLanguage() {
+            const storeUser = this.$store.state.user || {};
+            const userPref = normalizePreference(storeUser.language || this.user.language);
+            if (userPref) return userPref;
+            if (this.languagePref) return this.languagePref;
+            const site = normalizePreference(this.sys && this.sys.language);
+            return site || FOLLOW_SYSTEM;
+        },
         appBarColor() {
             // 对话框/工具条沿用顶栏品牌色；深色主题下保持原来的 'dark'
             return this.$vuetify.theme.dark ? 'dark' : this.navBgColor;
@@ -617,6 +666,7 @@ export default {
                         { icon: "mdi-cog", href: "/admin/settings", text: "appHeader.systemSettings", color: "blue darken-1"},
                         ...(this.moduleOn("multiuser") ? [{ icon: "mdi-account", href: "/admin/users", text: "appHeader.userManagement", color: "deep-orange"}] : []),
                         { icon: "mdi-import", href: "/admin/imports", text: "appHeader.importBooks", color: "green"},
+                        { icon: "mdi-email-search-outline", href: "/admin/email-import", text: "appHeader.emailImportReview", color: "teal"},
                         { icon: "mdi-library-shelves", href: "/admin/books", text: "appHeader.bookManagement", color: "blue darken-2"},
                         ...(this.sys.allow.share_link ? [{ icon: "mdi-cloud-outline", href: "/admin/shares", text: "appHeader.shareManagement", color: "teal" }] : []),
                         ...(this.moduleOn("community") ? [{ icon: "mdi-notebook", href: "/admin/all-expected", text: "expected.allPageTitle", color: "green"}] : []),
@@ -654,8 +704,12 @@ export default {
                     color: "teal",
                     groups: [
                         { icon: "mdi-account-eye-outline", href: "/booklists/publics", text: "appHeader.publicBooklists", color: "blue darken-1" },
-                        { icon: "mdi-heart-multiple", href: "/booklists/liked", text: "appHeader.likedBooklists", color: "red" },
-                        { icon: "mdi-format-list-bulleted-square", href: "/booklists/mylists", text: "appHeader.myBooklists", color: "orange"}
+                        // 站点未开启「必须登录」时，公开书单对游客开放（/api/booklists/public 无 @auth）；
+                        // 收藏/我的书单需要登录，游客只保留公开书单入口，避免点进去被弹回登录页。
+                        ...(this.user.is_login ? [
+                            { icon: "mdi-heart-multiple", href: "/booklists/liked", text: "appHeader.likedBooklists", color: "red" },
+                            { icon: "mdi-format-list-bulleted-square", href: "/booklists/mylists", text: "appHeader.myBooklists", color: "orange"}
+                        ] : []),
                     ],
                 }
             ];
@@ -709,7 +763,8 @@ export default {
                 .concat(this.user.is_login ? userLinks : [])
                 .concat(this.user.is_admin ? adminLinks : [])
                 .concat(this.user.is_login ? readingLinks : [])
-                .concat(this.user.is_login && this.moduleOn("shared_reading") && showItem("booklists") ? booklistLinks: [])
+                // REQUIRE_LOGIN 下游客访问公开书单页会被登录闸弹回登录页，不渲染这个死入口。
+                .concat(this.moduleOn("shared_reading") && showItem("booklists") && (this.user.is_login || this.sys.allow.require_login !== true) ? booklistLinks: [])
                 .concat(navLinks)
                 .concat(this.moduleOn("community") && this.sys.allow.user_memos ? memoLink : [])
                 .concat(this.moduleOn("shared_reading") && showItem("friends") && this.sys.friends.length > 0 ? friendLinks : [])
@@ -724,8 +779,12 @@ export default {
             }
         }
 
-        this.$backend("/user/info").then((rsp) => {
-            this.err = rsp.err;
+        // 复用路由守卫的会话请求，避免首屏再打一次 /user/info
+        this.$ensureSession().then((rsp) => {
+            this.err = rsp && rsp.err;
+            if (!rsp || !rsp.sys || !rsp.user) {
+                return;
+            }
             this.sys = rsp.sys;
             // 迟到的"匿名快照"不能覆盖已建立的登录会话（登录成功后 header 的响应才回来）
             const storeUser = this.$store.state.user;
@@ -740,12 +799,7 @@ export default {
             // 这五个字段必须走 mutation：dev 模式 store.strict=true，直接赋值会抛错
             this.$store.commit("sync_sys", rsp.sys);
             localStorage.setItem('sys_title', rsp.sys.title);
-            // 'auto' 是后端的出厂默认值，并不是一个可用的 locale：直接赋给
-            // $i18n.locale 会让 i18n 插件去 import('../../locales/auto.json')，
-            // 文件不存在 → 抛错 → 整页 error layout。auto 时保持插件的浏览器语言推断
-            if (rsp.sys.language && rsp.sys.language !== 'auto') {
-                this.$i18n.locale = rsp.sys.language;
-            }
+            this.applyLanguage(this.user, this.sys);
             // 对外链接的站点基地址（管理员可在设置里指定对外域名），
             // 缓存一份供首屏请求未返回时的分享/OPDS/WebDAV 地址兜底，见 utils/siteUrl.js
             if (process.client && typeof rsp.sys.siteUrl === 'string') {
@@ -801,7 +855,6 @@ export default {
         document.addEventListener("visibilitychange", this.onVisibilityChange);
     },
     beforeDestroy() {
-        this.closeAi();
         this.stopPolling();
         document.removeEventListener("visibilitychange", this.onVisibilityChange);
     },
@@ -826,6 +879,43 @@ export default {
                 if (!rsp || !rsp.sys) return;
                 this.sys = rsp.sys;
                 this.$store.commit("set_sys", rsp.sys);
+                this.applyLanguage(rsp.user, rsp.sys);
+            });
+        },
+        applyLanguage(user, sys) {
+            if (typeof this.$applyLocale !== "function") return;
+            this.$applyLocale(resolveLocale({
+                userLanguage: user && user.language,
+                siteLanguage: sys && sys.language,
+            })).catch(() => {});
+        },
+        async changeLanguage(value) {
+            const pref = normalizePreference(value) || FOLLOW_SYSTEM;
+            this.languagePref = pref;
+            writeCachedLanguage(pref);
+            if (typeof this.$applyLocale === "function") {
+                try {
+                    await this.$applyLocale(resolveLocale({
+                        userLanguage: pref,
+                        siteLanguage: this.sys.language,
+                    }));
+                } catch (e) {
+                    // 语言包加载失败时仍保存偏好
+                }
+            }
+            if (this.sys.footer === '') {
+                this.$store.commit("set_footer", this.$t('appHeader.defaultFooter'));
+            }
+            if (!this.user.is_login) return;
+            this.$store.commit("set_user_language", pref);
+            this.user = Object.assign({}, this.user, { language: pref });
+            this.$backend("/user/language", {
+                method: "POST",
+                body: JSON.stringify({ language: pref }),
+            }).then((rsp) => {
+                if (!rsp || rsp.err !== "ok") {
+                    this.$alert("error", (rsp && rsp.msg) || this.$t("settings.save_error"));
+                }
             });
         },
         isExternalLink(url) {
@@ -883,6 +973,7 @@ export default {
                 this.$alert('info', this.$t('appHeader.aiLoginRequired'), '/login');
                 return;
             }
+            this.aiLoaded = true;
             this.ai_enabled = !this.ai_enabled;
         },
         chunk: function (arr, len) {
@@ -925,10 +1016,15 @@ export default {
                 }
 
                 this.$store.commit('search_loading', true);
-                this.$router.push("/search?name=" + searchText).catch((error) => {
-                    this.$store.commit('search_loading', false);
-                    console.error("Search navigation failed:", error);
-                });
+                // 用回调而不是 .catch：旧 WebView / 老版 vue-router 的 push 返回 undefined
+                this.$router.push(
+                    "/search?name=" + searchText,
+                    () => this.$store.commit('search_loading', false),
+                    (error) => {
+                        this.$store.commit('search_loading', false);
+                        console.error("Search navigation failed:", error);
+                    }
+                );
             } else {
                 const ref = this.$refs.mobile_search || this.$refs.search;
                 if (ref) {
@@ -1156,8 +1252,8 @@ export default {
 }
 
 .app-navigation-drawer {
-    border-right: 2px solid rgba(0, 0, 0, 0.08) !important;
-    box-shadow: 2px 0 12px rgba(0, 0, 0, 0.08) !important;
+    border-right: 1px solid var(--ds-hairline, rgba(0, 0, 0, 0.08)) !important;
+    box-shadow: none !important;
     transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease !important;
     top: 56px !important;
     height: calc(100vh - 60px) !important;
@@ -1171,15 +1267,15 @@ export default {
 /* 抽屉背景由 <html data-appearance-dark> 驱动（app.html 首帧同步写入，applyAppearance 后续维护），
    不依赖组件挂载时 $vuetify.theme.dark 的取值时机，刷新后不会停在浅色 */
 html[data-appearance-dark="0"] .v-application .v-navigation-drawer.app-navigation-drawer {
-    background-color: #F7FAF7 !important;
+    background-color: var(--ds-surface, #f6f5f4) !important;
 }
 html[data-appearance-dark="1"] .v-application .v-navigation-drawer.app-navigation-drawer {
-    background-color: #1e1e1e !important;
+    background-color: var(--ds-surface, #202020) !important;
 }
 
 .theme--dark .app-navigation-drawer {
-    border-right-color: rgba(255, 255, 255, 0.08) !important;
-    box-shadow: 2px 0 12px rgba(0, 0, 0, 0.3) !important;
+    border-right-color: var(--ds-hairline, rgba(255, 255, 255, 0.08)) !important;
+    box-shadow: none !important;
 }
 
 @media (max-width: 1024px) {
@@ -1222,17 +1318,17 @@ html[data-appearance-dark="1"] .v-application .v-navigation-drawer.app-navigatio
 }
 
 .login-button {
-    background-color: #01847f !important;
+    background-color: var(--primary-color, #1976D2) !important;
     border-radius: 0 12px 12px 0 !important;
     margin: 3px 0 !important;
     padding: 3px !important;
-    color: white !important;
+    color: var(--ds-on-primary, #ffffff) !important;
 }
 
 .login-button .v-list-item-title {
     font-size: 16px !important;
-    font-weight: bold !important;
-    color: white !important;
+    font-weight: 600 !important;
+    color: var(--ds-on-primary, #ffffff) !important;
 }
 
 .login-button .v-icon {
@@ -1241,7 +1337,7 @@ html[data-appearance-dark="1"] .v-application .v-navigation-drawer.app-navigatio
 
 .app-navigation-drawer .v-list-item--icon-only.login-button .v-icon {
     margin-left: 0 !important;
-    color: white !important;
+    color: var(--ds-on-primary, #ffffff) !important;
 }
 
 .app-navigation-drawer .v-subheader {
@@ -1259,23 +1355,23 @@ html[data-appearance-dark="1"] .v-application .v-navigation-drawer.app-navigatio
 }
 
 .app-navigation-drawer .v-list-item-action {
-    background: linear-gradient(145deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0.05));
-    border-radius: 12px;
+    background: transparent;
+    border-radius: var(--ds-radius-sm, 6px);
     padding: 8px !important;
-    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(255, 255, 255, 0.1);
-    transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1) !important;
+    box-shadow: none;
+    transition: background-color 0.2s ease !important;
 }
 
 .app-navigation-drawer .v-list-item:hover .v-list-item-action {
-    background: linear-gradient(145deg, rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0.1));
-    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.12), 0 2px 4px rgba(255, 255, 255, 0.15);
-    transform: translateY(-1px);
+    background: color-mix(in srgb, var(--primary-color, #1976D2) 8%, transparent);
+    box-shadow: none;
+    transform: none;
 }
 
 .app-navigation-drawer .v-list-item--active .v-list-item-action {
-    background: linear-gradient(145deg, rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0.15));
-    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.15), 0 3px 6px rgba(255, 255, 255, 0.2);
-    transform: translateY(-1px);
+    background: color-mix(in srgb, var(--primary-color, #1976D2) 14%, transparent);
+    box-shadow: none;
+    transform: none;
 }
 
 .app-navigation-drawer .v-list-item--icon-only {
@@ -1299,6 +1395,7 @@ html[data-appearance-dark="1"] .v-application .v-navigation-drawer.app-navigatio
 .app-navigation-drawer .v-list-group__header > .v-list-item {
     padding-left: 16px !important;
     padding-right: 0 !important;
+    background: transparent !important;
 }
 
 .app-navigation-drawer .v-list-group__header > .v-list-item > .v-list-item__prepend {
@@ -1350,27 +1447,32 @@ html[data-appearance-dark="1"] .v-application .v-navigation-drawer.app-navigatio
 }
 
 .app-navigation-drawer .v-list-item:not(.v-list-item--icon-only):hover {
-    background: linear-gradient(90deg, rgba(102, 126, 234, 0.08) 0%, rgba(102, 126, 234, 0.02) 100%);
+    background: color-mix(in srgb, var(--primary-color, #1976D2) 7%, transparent);
     border-radius: 0 12px 12px 0;
 }
 
-.app-navigation-drawer .v-list-item:not(.v-list-item--icon-only).v-list-item--active {
-    background: linear-gradient(90deg, rgba(102, 126, 234, 0.15) 0%, rgba(102, 126, 234, 0.05) 100%);
+.app-navigation-drawer .v-list-item:not(.v-list-item--icon-only):not(.v-list-group__header).v-list-item--active {
+    background: color-mix(in srgb, var(--primary-color, #1976D2) 13%, transparent);
     border-radius: 0 12px 12px 0;
 }
 
 .app-navigation-drawer .v-list-group__items > .v-list-item--group-child:hover {
-    background: linear-gradient(90deg, rgba(102, 126, 234, 0.08) 0%, rgba(102, 126, 234, 0.02) 100%);
+    background: color-mix(in srgb, var(--primary-color, #1976D2) 7%, transparent);
     border-radius: 0 12px 12px 0;
 }
 
 .app-navigation-drawer .v-list-group__items > .v-list-item--active {
-    background: linear-gradient(90deg, rgba(102, 126, 234, 0.15) 0%, rgba(102, 126, 234, 0.05) 100%);
+    background: color-mix(in srgb, var(--primary-color, #1976D2) 13%, transparent);
     border-radius: 0 12px 12px 0;
 }
 
 .app-navigation-drawer .v-list-item::before {
     border-radius: inherit;
+    opacity: 0 !important;
+}
+
+.app-navigation-drawer .v-list-item:focus-visible::before {
+    opacity: 0.12 !important;
 }
 
 .theme--light .app-navigation-drawer .v-list-group__items > .v-list-item--group-child.v-list-item--active {
@@ -1559,5 +1661,49 @@ html[data-appearance-dark="1"] .v-application .v-navigation-drawer.app-navigatio
   filter: none !important;
   -webkit-appearance: none !important;
   appearance: none !important;
+}
+
+.language-menu {
+    width: max-content;
+    max-width: 260px;
+    padding: 4px;
+    background: var(--ds-canvas) !important;
+    border: 1px solid var(--ds-hairline);
+}
+
+.language-menu__list {
+    padding: 0;
+    background: transparent !important;
+}
+
+.language-menu__item {
+    min-height: 34px !important;
+    margin-bottom: 2px;
+    padding: 0 12px !important;
+    border-radius: calc(var(--app-radius, 8px) - 2px);
+    color: var(--ds-body);
+}
+
+.language-menu__item:last-child {
+    margin-bottom: 0;
+}
+
+.language-menu__item:hover {
+    background: var(--ds-surface);
+}
+
+.language-menu__item--active {
+    background: var(--ds-surface-strong);
+}
+
+.language-menu__item--active .language-menu__label {
+    color: var(--ds-primary-text);
+    font-weight: 500;
+}
+
+.language-menu__label {
+    font-size: 13px;
+    line-height: 1.4;
+    white-space: nowrap;
 }
 </style>

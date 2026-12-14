@@ -3,9 +3,11 @@
 
 import datetime
 import hashlib
+import hmac
 import logging
+import secrets
+
 import re
-import time
 import json
 import os
 import uuid
@@ -14,32 +16,21 @@ from webserver import site_time
 from webserver.i18n import _
 
 from social_sqlalchemy.storage import JSONType, SQLAlchemyMixin
-from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func, or_
+from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func, inspect, or_, text
 from sqlalchemy.ext.mutable import Mutable
 from sqlalchemy.orm import object_session, relationship, declarative_base
-from webserver.constants import BOOK_TYPE_EBOOK
+from webserver.constants import (
+    BOOK_TYPE_EBOOK,
+    NEW_USER_PERMISSION_ITEMS,
+    NEW_USER_PERMISSION_KEYS,
+)
+from webserver.base.auth_security import hash_password, verify_password
 
 
 # 阅读状态常量
 READ_STATE_UNREAD = 0  # 未读
 READ_STATE_READING = 1  # 在读
 READ_STATE_FINISHED = 2  # 已读完
-
-Base = declarative_base()
-
-
-def mksalt():
-    import random
-    import string
-
-    # for python3, just use: crypt.mksalt(crypt.METHOD_SHA512)
-    saltchars = string.ascii_letters + string.digits + "./"
-    salt = []
-    for c in range(32):
-        idx = int(random.random() * 10000) % len(saltchars)
-        salt.append(saltchars[idx])
-    return "".join(salt)
-
 
 Base = declarative_base()
 
@@ -87,9 +78,11 @@ class MutableDict(Mutable, dict):
 
 
 class Reader(Base, SQLAlchemyMixin):
-    DEFAULT_PERMISSION = ""
-    DISABLE_MANAGE = "USED"
-    DISABLE_PUSH = "P"
+    # 新注册用户的逐项默认权限：权限码 -> (CONF 键, 旧版粗粒度开关)。
+    # 权限串里小写=允许、大写=禁止；逐项键没配置过时回退到旧开关，
+    # 保证升级前已关闭的书籍管理/推送权限不会被默认值重新放开。
+    SIGNUP_PERMISSION_ITEMS = NEW_USER_PERMISSION_ITEMS
+    SIGNUP_PERMISSION_KEYS = NEW_USER_PERMISSION_KEYS
 
     OVERSIZE_SHRINK_RATE = 0.8
     SQLITE_MAX_LENGTH = 32 * 1024.0
@@ -125,6 +118,15 @@ class Reader(Base, SQLAlchemyMixin):
     allow_statistic = Column(Boolean, default=True, nullable=False)  # 是否采集该用户的阅读/下载统计，默认采集（opt-out）
     show_home_recommendations = Column(Boolean, default=True, nullable=False)  # 首页展示其他用户推荐，见 plan/Social_Reading_Plan.md
     allow_review = Column(Boolean, default=True, nullable=False)  # 是否允许发表评论（管理员可禁止）
+    auth_version = Column(Integer, default=0, nullable=False, server_default="0")
+    reset_token_hash = Column(String(64), default="", nullable=False, server_default="")
+    reset_expires_at = Column(DateTime)
+    reset_used_at = Column(DateTime)
+    reset_requested_at = Column(DateTime)
+
+    __table_args__ = (
+        Index("ix_readers_reset_token_hash", "reset_token_hash"),
+    )
 
     def __str__(self):
         return "<id=%d, username=%s, email=%s, admin:%d>" % (
@@ -178,12 +180,22 @@ class Reader(Base, SQLAlchemyMixin):
         self.limit_categories = default_range.get("categories", "") or ""
         self.limit_tags = default_range.get("tags", "") or ""
 
+    @classmethod
+    def signup_default_permission(cls, conf):
+        """按逐项开关计算新用户默认权限串（大写字母表示禁用）。"""
+        disabled = []
+        for code, key, legacy_key in cls.SIGNUP_PERMISSION_ITEMS:
+            allowed = conf.get(key)
+            if allowed is None and legacy_key:
+                allowed = conf.get(legacy_key, True)
+            if allowed is None:
+                allowed = True
+            if not allowed:
+                disabled.append(code.upper())
+        return "".join(sorted(disabled))
+
     def apply_signup_defaults(self, conf):
-        self.permission = self.DEFAULT_PERMISSION
-        if not conf.get("ALLOW_NEW_USER_MANAGE_BOOK", True):
-            self.permission += self.DISABLE_MANAGE
-        if not conf.get("ALLOW_NEW_USER_PUSH_BOOK", True):
-            self.permission += self.DISABLE_PUSH
+        self.permission = self.signup_default_permission(conf)
         self.active = conf.get("ENABLE_AUTO_NEW_USER_APPROVAL", False)
         self.apply_default_read_range(conf)
 
@@ -209,20 +221,105 @@ class Reader(Base, SQLAlchemyMixin):
             name = "%s%s" % (base, uuid.uuid4().hex[:8])
         self.username = name
 
-    def reset_password(self):
-        s = "%s%s%s" % (self.username, self.create_time.strftime("%s"), time.time())
-        p = hashlib.md5(s.encode("UTF-8")).hexdigest()[:16]
-        self.set_secure_password(p)
-        return p
+    def verify_password(self, raw_password):
+        return verify_password(raw_password or "", self.password or "", self.salt or "")
 
     def get_secure_password(self, raw_password):
-        p1 = hashlib.sha256(raw_password.encode("UTF-8")).hexdigest()
-        p2 = hashlib.sha256((self.salt + p1).encode("UTF-8")).hexdigest()
-        return p2
+        return self.password if self.verify_password(raw_password).ok else ""
 
-    def set_secure_password(self, raw_password):
-        self.salt = mksalt()
-        self.password = self.get_secure_password(raw_password)
+    def set_secure_password(self, raw_password, revoke_sessions=True):
+        self.password = hash_password(raw_password)
+        self.salt = "__bcrypt__"
+        if revoke_sessions and self.id:
+            self.auth_version = (self.auth_version or 0) + 1
+
+    def upgrade_password(self, raw_password):
+        self.password = hash_password(raw_password)
+        self.salt = "__bcrypt__"
+        try:
+            self.save()
+            logging.info("AUTH_PASSWORD_UPGRADED user_id=%s username=%s", self.id, self.username)
+            return True
+        except Exception:
+            logging.warning("Failed to upgrade password hash for user %s", self.id, exc_info=True)
+            session = object_session(self)
+            if session is not None:
+                session.rollback()
+            return False
+
+    def increment_auth_version(self):
+        self.auth_version = (self.auth_version or 0) + 1
+
+    @staticmethod
+    def hash_reset_token(raw_token):
+        return hashlib.sha256((raw_token or "").encode("UTF-8")).hexdigest()
+
+    @classmethod
+    def get_by_reset_token(cls, raw_token):
+        token_hash = cls.hash_reset_token(raw_token)
+        if not raw_token:
+            return None
+        return cls._session().query(cls).filter(cls.reset_token_hash == token_hash).first()
+
+    def password_reset_valid(self, raw_token):
+        if not raw_token or not self.reset_token_hash or self.reset_used_at:
+            return False
+        if not hmac.compare_digest(self.reset_token_hash, self.hash_reset_token(raw_token)):
+            return False
+        return bool(self.reset_expires_at and self.reset_expires_at > datetime.datetime.now())
+
+    def password_reset_retry_after(self, interval=60):
+        if not self.reset_requested_at:
+            return 0
+        elapsed = (datetime.datetime.now() - self.reset_requested_at).total_seconds()
+        return max(0, int(interval - elapsed))
+
+    def issue_password_reset(self, ttl_minutes=30):
+        raw_token = secrets.token_urlsafe(32)
+        now = datetime.datetime.now()
+        self.reset_token_hash = self.hash_reset_token(raw_token)
+        self.reset_expires_at = now + datetime.timedelta(minutes=ttl_minutes)
+        self.reset_used_at = None
+        self.reset_requested_at = now
+        self.save()
+        return raw_token
+
+    def revoke_password_reset(self, mark_used=True, expected_hash=None):
+        if expected_hash is not None and not hmac.compare_digest(self.reset_token_hash or "", expected_hash):
+            return False
+        self.reset_token_hash = ""
+        self.reset_expires_at = None
+        self.reset_used_at = datetime.datetime.now() if mark_used else None
+        self.reset_requested_at = None
+        self.save()
+        return True
+
+    def complete_password_reset(self, raw_token, new_password):
+        if not self.password_reset_valid(raw_token):
+            return False
+        now = datetime.datetime.now()
+        session = object_session(self) or self._session()
+        values = {
+            "password": hash_password(new_password),
+            "salt": "__bcrypt__",
+            "auth_version": Reader.auth_version + 1,
+            "reset_token_hash": "",
+            "reset_used_at": now,
+            "reset_expires_at": None,
+        }
+        try:
+            updated = session.query(Reader).filter(
+                Reader.id == self.id,
+                Reader.reset_token_hash == self.hash_reset_token(raw_token),
+                Reader.reset_used_at.is_(None),
+                Reader.reset_expires_at > now,
+            ).update(values, synchronize_session=False)
+            session.commit()
+            return updated == 1
+        except Exception:
+            session.rollback()
+            logging.warning("Failed to complete password reset for user %s", self.id, exc_info=True)
+            return False
 
     def init_avatar(self, social_user):
         anyone = "http://tva1.sinaimg.cn/default/images/default_avatar_male_50.gif"
@@ -236,7 +333,11 @@ class Reader(Base, SQLAlchemyMixin):
             )
 
     def get_active_code(self):
-        return self.get_secure_password(self.create_time.strftime("%Y-%m-%d %H:%M:%S"))
+        p1 = hashlib.sha256(
+            self.create_time.strftime("%Y-%m-%d %H:%M:%S").encode("UTF-8")
+        ).hexdigest()
+        secret = self.salt if self.salt != "__bcrypt__" else self.password
+        return hashlib.sha256((secret + p1).encode("UTF-8")).hexdigest()
 
     def get_social_username(self, si):
         for k in ["username", "login"]:
@@ -1297,6 +1398,34 @@ class BookShare(Base, SQLAlchemyMixin):
         return self.status == self.STATUS_ACTIVE and not self.is_expired(now) and not self.is_exhausted()
 
 
+class BookAssociation(Base, SQLAlchemyMixin):
+    __tablename__ = "book_associations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    link_id = Column(BigInteger, nullable=False)
+    book_id = Column(Integer, nullable=False)
+    related_book_id = Column(Integer, nullable=False)
+    category = Column(String(16), nullable=False)
+    create_time = Column(DateTime, nullable=False)
+    update_time = Column(DateTime, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("book_id", "related_book_id", name="uq_book_associations_pair"),
+        Index("ix_book_associations_link", "link_id"),
+        Index("ix_book_associations_related", "related_book_id"),
+    )
+
+    def __init__(self, link_id, book_id, related_book_id, category, create_time=None):
+        super(BookAssociation, self).__init__()
+        self.link_id = link_id
+        self.book_id = book_id
+        self.related_book_id = related_book_id
+        self.category = category
+        now = create_time or datetime.datetime.now()
+        self.create_time = now
+        self.update_time = now
+
+
 class MyNexusBookAnalysis(Base, SQLAlchemyMixin):
     __tablename__ = "mynexus_book_analyses"
 
@@ -1336,6 +1465,118 @@ class MyNexusChatSession(Base, SQLAlchemyMixin):
         self.update_time = datetime.datetime.now()
 
 
+class EmailImportState(Base, SQLAlchemyMixin):
+    """邮箱收书：每个 IMAP 文件夹的 UID 拉取游标。"""
+
+    __tablename__ = "email_import_state"
+
+    mailbox = Column(String(512), primary_key=True)
+    uidvalidity = Column(BigInteger, nullable=False, default=0)
+    last_uid = Column(BigInteger, nullable=False, default=0)
+    updated_at = Column(DateTime, nullable=False)
+
+    def __init__(self, mailbox, uidvalidity=0, last_uid=0):
+        self.mailbox = mailbox
+        self.uidvalidity = int(uidvalidity or 0)
+        self.last_uid = int(last_uid or 0)
+        self.updated_at = datetime.datetime.now()
+
+
+class EmailImportItem(Base, SQLAlchemyMixin):
+    """邮箱收书：每个附件一条待审核/导入记录。
+
+    收信阶段只落文件与元数据，不解析附件内容；管理员 approve 后才进入
+    ScanService 导入。attachment_hash 用完整文件 sha256，作为同一封信
+    重复投递/重复拉取的幂等键。
+    """
+
+    __tablename__ = "email_import_items"
+
+    id = Column(Integer, primary_key=True)
+    mailbox = Column(String(512), nullable=False, default="")
+    uid = Column(BigInteger, nullable=False, default=0)
+    uidvalidity = Column(BigInteger, nullable=False, default=0)
+    message_id = Column(String(512), nullable=False, default="")
+    sender = Column(String(512), nullable=False, default="")
+    subject = Column(String(1024), nullable=False, default="")
+    received_at = Column(DateTime)
+    attachment_name = Column(String(512), nullable=False, default="")
+    attachment_hash = Column(String(128), nullable=False, default="")
+    size = Column(BigInteger, nullable=False, default=0)
+    format = Column(String(32), nullable=False, default="")
+    quarantine_path = Column(String(1024), nullable=False, default="")
+    status = Column(String(24), nullable=False, default="pending")
+    import_id = Column(BigInteger, nullable=False, default=0)
+    book_id = Column(Integer, nullable=False, default=0)
+    attempts = Column(Integer, nullable=False, default=0)
+    reason = Column(String(1024), nullable=False, default="")
+    # 管理员本次批准是否按私藏入库；逐条保存，避免批量审批时混用同一个全局开关。
+    sole = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+    STATUS_PENDING = "pending"
+    STATUS_APPROVED = "approved"
+    STATUS_IMPORTING = "importing"
+    STATUS_IMPORTED = "imported"
+    STATUS_EXIST = "exist"
+    STATUS_INVALID = "invalid"
+    STATUS_REJECTED = "rejected"
+    STATUS_EXPIRED = "expired"
+    STATUS_ERROR = "error"
+
+    ALL_STATUSES = (
+        STATUS_PENDING, STATUS_APPROVED, STATUS_IMPORTING, STATUS_IMPORTED,
+        STATUS_EXIST, STATUS_INVALID, STATUS_REJECTED, STATUS_EXPIRED, STATUS_ERROR,
+    )
+    # 仍占用隔离区文件、需要参与容量统计的状态
+    ACTIVE_STATUSES = (
+        STATUS_PENDING, STATUS_APPROVED, STATUS_IMPORTING, STATUS_INVALID, STATUS_ERROR,
+    )
+    # 管理员可以拒绝的状态（importing 不允许，避免删掉正在导入的源文件）
+    REJECTABLE_STATUSES = (
+        STATUS_PENDING, STATUS_APPROVED, STATUS_INVALID, STATUS_ERROR,
+    )
+    # 可以删除记录的终态；进行中/待处理的行仍依赖队列与隔离文件，不对其开放删除
+    DELETABLE_STATUSES = (
+        STATUS_IMPORTED, STATUS_EXIST, STATUS_INVALID, STATUS_REJECTED,
+        STATUS_EXPIRED, STATUS_ERROR,
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "mailbox", "uidvalidity", "uid", "attachment_hash",
+            name="uq_email_import_item_uid",
+        ),
+        Index("ix_email_import_items_status", "status", "created_at"),
+        Index("ix_email_import_items_import_id", "import_id"),
+        Index("ix_email_import_items_hash", "attachment_hash"),
+    )
+
+    def __init__(self, mailbox, uid, uidvalidity, attachment_hash="", status=STATUS_PENDING):
+        now = datetime.datetime.now()
+        self.mailbox = mailbox or ""
+        self.uid = int(uid or 0)
+        self.uidvalidity = int(uidvalidity or 0)
+        self.attachment_hash = attachment_hash or ""
+        self.status = status
+        self.message_id = ""
+        self.sender = ""
+        self.subject = ""
+        self.received_at = None
+        self.attachment_name = ""
+        self.size = 0
+        self.format = ""
+        self.quarantine_path = ""
+        self.import_id = 0
+        self.book_id = 0
+        self.attempts = 0
+        self.reason = ""
+        self.sole = False
+        self.created_at = now
+        self.updated_at = now
+
+
 def user_syncdb(engine):
     Base.metadata.create_all(engine)
 
@@ -1343,8 +1584,65 @@ def user_syncdb(engine):
 # 表结构随功能迭代新增的表，不希望依赖运维方手动重新执行 `--syncdb` 才能用上
 # （`docker/start.sh` 每次启动都会跑 --syncdb，但手工部署/测试环境不一定会），
 # 在正常的 make_app() 启动路径里也顺带补建一次，checkfirst=True 天然幂等。
-_NEW_TABLES_AUTO_ENSURE = (ReadingRecord, BookReview, InstalledTool, BookReadingStats, BookList, BookListBook, BookListLike, ManualReadingLog, BookVisit, GuestDownloadDaily, BookShare, ScanDirSnapshot, MyNexusBookAnalysis, MyNexusChatSession, KoreaderPosition)
+_NEW_TABLES_AUTO_ENSURE = (
+    ReadingRecord,
+    BookReview,
+    InstalledTool,
+    BookReadingStats,
+    BookList,
+    BookListBook,
+    BookListLike,
+    ManualReadingLog,
+    BookVisit,
+    GuestDownloadDaily,
+    BookShare,
+    BookAssociation,
+    ScanDirSnapshot,
+    MyNexusBookAnalysis,
+    MyNexusChatSession,
+    KoreaderPosition,
+    EmailImportState,
+    EmailImportItem,
+)
 
 
 def ensure_new_tables(engine):
     Base.metadata.create_all(engine, tables=[m.__table__ for m in _NEW_TABLES_AUTO_ENSURE], checkfirst=True)
+    _ensure_reader_auth_columns(engine)
+    try:
+        inspector = inspect(engine)
+        if "email_import_items" not in inspector.get_table_names():
+            return
+        columns = {col["name"] for col in inspector.get_columns("email_import_items")}
+        if "sole" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "ALTER TABLE email_import_items ADD COLUMN sole BOOLEAN NOT NULL DEFAULT 0"
+                ))
+    except Exception as err:
+        logging.warning("Failed to ensure email_import_items.sole column: %s", err)
+
+
+def _ensure_reader_auth_columns(engine):
+    definitions = {
+        "auth_version": "INTEGER NOT NULL DEFAULT 0",
+        "reset_token_hash": "VARCHAR(64) NOT NULL DEFAULT ''",
+        "reset_expires_at": "DATETIME",
+        "reset_used_at": "DATETIME",
+        "reset_requested_at": "DATETIME",
+    }
+    try:
+        inspector = inspect(engine)
+        if Reader.__tablename__ not in inspector.get_table_names():
+            return
+        columns = {col["name"] for col in inspector.get_columns(Reader.__tablename__)}
+        with engine.begin() as conn:
+            for name, definition in definitions.items():
+                if name not in columns:
+                    logging.info("Adding readers.%s column for auth hardening", name)
+                    conn.execute(text("ALTER TABLE readers ADD COLUMN %s %s" % (name, definition)))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_readers_reset_token_hash ON readers (reset_token_hash)"
+            ))
+    except Exception as err:
+        logging.warning("Failed to ensure readers auth columns: %s", err)

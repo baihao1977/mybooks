@@ -33,6 +33,7 @@ from webserver.base.meta_helper import guess_authors, guess_tags
 from webserver.base.homepage import get_homepage_config
 from webserver.base import modules as feature_modules
 from webserver.services.book_visit_service import BookVisitService
+from webserver.services import book_association_service
 from webserver.services.book_access_service import BookAccessService
 from webserver.services.autofill import AutoFillService
 from webserver.services.perf_monitor import PerfMonitor
@@ -40,6 +41,7 @@ from webserver.services.ai_fillinfo import AIFillInfoService
 from webserver.services.catalog import CatalogExtractService
 from webserver.services.word_count import WordCountService
 from webserver.services.book_search import BookSearch
+from webserver.services import converter
 from webserver.services.converter import ConverterService
 from webserver.services.extract import ExtractService, load_txt_content_index
 from webserver.services.mail import MailService
@@ -172,7 +174,7 @@ class Index(BaseHandler):
         ids = [int(p) for p in self.get_argument("exclude", "").split(",") if p.strip().isdigit()]
         return frozenset(ids[:MAX_SHOWN_IDS])
 
-    def _recommend_home_ids(self, cnt_random, cnt_recent, exclude_ids, seed, reader_id):
+    def _recommend_home_ids(self, cnt_random, cnt_recent, exclude_ids, seed, reader_id, avoid_ids=frozenset()):
         if not feature_modules.module_enabled(feature_modules.MODULE_SHARED_READING):
             return None
         if not CONF.get("RECOMMEND_ENABLE", True):
@@ -189,7 +191,7 @@ class Index(BaseHandler):
             is_visible=self.is_features_visible,
             exclude_ids=frozenset(exclude_ids),
             rng=random.Random(seed),
-            avoid_ids=self._shown_ids(),
+            avoid_ids=self._shown_ids() | frozenset(avoid_ids),
             shuffle=not self._stable_home(),
         )
         try:
@@ -338,6 +340,76 @@ class IndexNew(IndexSection):
 
 class IndexSocial(IndexSection):
     SECTION = "social"
+
+
+class IndexHome(IndexSection):
+    """首页首屏一次取回 social/new/random，避免三个请求串行等待。
+
+    服务端 new/random 本来就共用同一候选池，合并后同时省掉一次候选池计算。
+    “换一批”仍走原来的单区块接口。
+    """
+
+    SECTION = "home"
+
+    @js
+    @throttle()
+    async def get(self):
+        homepage_config = get_homepage_config()
+        hidden = set(homepage_config.get("hidden") or [])
+        social_visible = "index.socialRecommendation" not in hidden
+        random_visible = "index.randomRecommendation" not in hidden
+        new_visible = "index.newRecommendation" not in hidden
+        cnt_random, cnt_recent = self._canonical_counts(hidden)
+
+        result = {
+            "err": "ok",
+            "social_recommend_books": [],
+            "random_books": [],
+            "random_books_count": 0,
+            "new_books": [],
+            "new_books_count": 0,
+            "seed": "",
+        }
+        if social_visible:
+            result["social_recommend_books"] = await self._social_recommend_books()
+
+        if not ((random_visible and cnt_random > 0) or (new_visible and cnt_recent > 0)):
+            return result
+
+        t0 = time.perf_counter()
+        ids = await self.run_calibre_read_async(self._all_book_ids)
+        t_ids = time.perf_counter()
+        if not ids:
+            result["err"] = "nobooks"
+            return result
+
+        cnt_recent = min(cnt_recent, len(ids))
+        cnt_random = min(cnt_random, len(ids))
+        reader_id = self.user_id() or None
+        seed = self._home_seed(reader_id)
+        social_ids = frozenset(b.get("id") for b in result["social_recommend_books"] if b.get("id"))
+        home_ids = self._recommend_home_ids(cnt_random, cnt_recent, [], seed, reader_id, avoid_ids=social_ids)
+        random_ids, new_ids, reasons = home_ids or (
+            *self._legacy_home_ids(ids, cnt_random, cnt_recent, self._shown_ids() | social_ids),
+            {},
+        )
+        result["seed"] = seed if home_ids else ""
+
+        if random_visible and cnt_random > 0:
+            books = await self._section_books(random_ids[:cnt_random], reasons, cover_only=True)
+            result["random_books"] = books
+            result["random_books_count"] = len(books)
+        if new_visible and cnt_recent > 0:
+            books = await self._section_books(new_ids[:cnt_recent], reasons, cover_only=False)
+            result["new_books"] = books
+            result["new_books_count"] = len(books)
+
+        logging.info(
+            "[index/home timing] ids=%.0fms total=%.0fms social=%d new=%d random=%d",
+            (t_ids - t0) * 1000, (time.perf_counter() - t0) * 1000,
+            len(result["social_recommend_books"]), len(result["new_books"]), len(result["random_books"]),
+        )
+        return result
 
 
 class HomepageConfig(BaseHandler):
@@ -896,40 +968,29 @@ class BookConverter(BaseHandler):
         if not self.is_admin() and not self.is_book_owner(book_id, self.user_id()):
             return {"err": "user.no_permission", "msg": _("无权限")}
 
-        fmts = []
-        paths = []
-        for fmt in constants.SUPPORTED_EBOOK_FORMATS:
-            book_path = book.get("fmt_%s" % fmt, None)
-            if book_path:
-                fmts.append(fmt)
-                paths.append(book_path)
+        source = self.get_argument("source", "")
+        target = self.get_argument("target", "")
+        formats = [fmt for fmt in constants.ACCEPTED_BOOK_FORMATS if book.get("fmt_%s" % fmt)]
+        status = converter.validate_conversion(formats, source, target)
+        if status == "missing_params":
+            return {"err": "params.invalid", "msg": _("请选择源格式和输出格式")}
+        if status == "unsupported_source":
+            return {"err": "params.invalid", "msg": _("该格式不支持转换")}
+        if status == "source_missing":
+            return {"err": "params.book.invalid", "msg": _("本书没有该源格式文件")}
+        if status == "unsupported_target":
+            return {"err": "params.invalid", "msg": _("不支持该格式转换")}
+        if status == "target_exists":
+            return {"err": "params.book.invalid", "msg": _("本书已有目标格式，不需要转换")}
 
-        if not fmts:
-            # 仅含 DJVU/UVZ/CBZ 等扫描版格式的书籍没有可转换的电子书源
-            return {"err": "params.book.invalid", "msg": _("本书没有可转换的格式")}
-
-        if ('epub' in fmts) and ('azw3' in fmts):
-            return {"err": "params.book.invalid", "msg": _("本书已有EPUB及Kindle版本, 不需要转换")}
-
-        if fmts[0] == "epub":
-            fmt = "azw3"
-        elif fmts[0] == "pdf":
-            fmt = "epub"
-        else:
-            fmt = "epub"
-
-        if 'docx' in fmts:
-            # docx is preferred than pdf
-            fpath = paths[fmts.index('docx')]
-        else:
-            fpath = paths[0]
-
+        source = converter.normalize_book_format(source)
+        target = converter.normalize_book_format(target)
         service = ConverterService()
         if service.is_book_converting(book):
             return {"err": "params.book.converting", "msg": _("本书正在转换中，请稍后再试")}
-        logging.info(f"Start converting book {book_id} from {fmts[0]} to {fmt}, title:{book.get('title', '')}")
-        service.convert_and_save(self.user_id(), book, fpath, fmt)
-        return {"err": "ok", "content": "%s" % _("转换成功，请稍后刷新页面查看")}
+        logging.info(f"Start converting book {book_id} from {source} to {target}, title:{book.get('title', '')}")
+        service.convert_and_save(self.user_id(), book, book["fmt_%s" % source], target)
+        return {"err": "ok", "content": "%s" % _("开始转换，请稍后刷新页面查看")}
 
 
 class BookToPDF(BaseHandler):
@@ -967,7 +1028,7 @@ class BookToPDF(BaseHandler):
         if service.is_book_converting(book):
             return {"err": "params.book.converting", "msg": _("本书正在转换中，请稍后再试")}
         service.convert_and_save(self.user_id(), book, fpath, "pdf")
-        return {"err": "ok", "content": "%s" % _("转换成功，请稍后刷新页面查看")}
+        return {"err": "ok", "content": "%s" % _("开始转换，请稍后刷新页面查看")}
 
 
 class BookSetSole(BaseHandler):
@@ -978,11 +1039,9 @@ class BookSetSole(BaseHandler):
         if not book:
             return {"err": "params.book.invalid", "msg": _("书籍已不存在")}
         bid = book["id"]
-        if isinstance(book["collector"], dict):
-            cid = book["collector"]["id"]
-        else:
-            cid = book["collector"].id
-        if not self.current_user.can_edit() or not (self.is_admin() or self.is_book_owner(bid, cid)):
+        if not self.current_user.can_edit() or not (
+            self.is_admin() or self.is_book_owner(bid, self.user_id())
+        ):
             return {"err": "permission", "msg": _("无权操作")}
 
         succeed = False
@@ -1172,10 +1231,11 @@ class BookRefer(BaseHandler):
                 if data:
                     org_mi.cover_data = ("jpeg", data)
                     dynamic_cover = True
-        if org_mi.cover_data and org_mi.cover_data[1] and org_mi.cover_data[1][:4] == b"RIFF":
-            org_mi.cover_data = ("jpeg", ImageHelper.convert_to_jpeg(org_mi.cover_data[1]))
+        org_mi.cover_data = ImageHelper.sanitize_cover_data(org_mi.cover_data)
+        org_mi.set(CALIBRE_COLUMN_EXT_LINK, "")
         org_mi.timestamp = nowf()
         self.calibre_db.set_metadata(book_id, org_mi, force_changes=True)
+        self.calibre_db_cache.set_field(CALIBRE_COLUMN_EXT_LINK, {book_id: ""})
         self.calibre_db_cache.set_field(CALIBRE_COLUMN_CATEGORY, {book_id: ""})
         self.calibre_db_cache.set_field(CALIBRE_COLUMN_DYNAMIC_COVER, {book_id: 1 if dynamic_cover else 0})
         if _translators:
@@ -1315,7 +1375,7 @@ class BookRefer(BaseHandler):
         _authors, _translators = [], []
         if only_cover == "yes":
             # just set cover
-            if not refer_mi.cover_data:
+            if not refer_mi.cover_data or not refer_mi.cover_data[1]:
                 return {"err": "plugin.no_cover", "msg": _("未找到封面信息")}
             mi.cover_data = refer_mi.cover_data
         elif only_author_comments == "yes":
@@ -1353,6 +1413,11 @@ class BookRefer(BaseHandler):
                 _authors, _translators = guess_authors([refer_mi.author_sort])
             refer_mi.authors = _authors
             mi.smart_update(refer_mi, replace_metadata=True)
+
+        refer_website = (getattr(refer_mi, "website", None) or (metadata or {}).get("website") or "").strip()
+        if refer_website.startswith(("http://", "https://")) and len(refer_website) < 500:
+            mi.set(CALIBRE_COLUMN_EXT_LINK, refer_website)
+            self.calibre_db_cache.set_field(CALIBRE_COLUMN_EXT_LINK, {book_id: refer_website})
 
         mi.timestamp = nowf()
         self.calibre_db.set_metadata(book_id, mi, force_changes=True)
@@ -1575,6 +1640,45 @@ class BookVisitsClear(BaseHandler):
     def post(self):
         BookVisitService.clear(self.user_id())
         return {"err": "ok", "msg": _("浏览记录已清空")}
+
+
+class BookAssociations(BaseHandler):
+    @js
+    def get(self, id):
+        book_id = int(id)
+        if not self.get_book(book_id, raise_exception=False):
+            return {"err": "params.book.invalid", "msg": _("书籍已不存在")}
+        entries = book_association_service.entries_for_book(self.sqlite_session, book_id)
+        ids = [other_id for other_id, _ in entries]
+        books = {b["id"]: b for b in self.get_books_for_list(ids=ids)} if ids else {}
+        result = []
+        for other_id, category in entries:
+            book = books.get(other_id)
+            if not book:
+                continue
+            data = BookFormatter(self, book).format()
+            data["association_category"] = category
+            result.append(data)
+        can_edit = bool(self.is_admin() or self.is_book_owner(book_id, self.user_id()))
+        return {"err": "ok", "title": _("关联书籍"), "books": result, "can_edit": can_edit}
+
+
+class BookAssociationsSave(BaseHandler):
+    @js
+    @auth
+    def post(self, id):
+        book_id = int(id)
+        if not (self.is_admin() or self.is_book_owner(book_id, self.user_id())):
+            return {"err": "params.book.no_permission", "msg": _("无权操作")}
+        data = tornado.escape.json_decode(self.request.body) if self.request.body else {}
+        link_id = book_association_service.save(
+            self.sqlite_session,
+            book_id,
+            additions=data.get("additions") or [],
+            updates=data.get("updates") or [],
+            deletions=data.get("deletions") or [],
+        )
+        return {"err": "ok", "link_id": link_id}
 
 
 class BookWantToRead(BaseHandler):
@@ -2318,11 +2422,9 @@ class BookEdit(BaseHandler):
             return {"err": "params.book.invalid", "msg": _("书籍已不存在")}
         bid = book["id"]
         update_books = []
-        if isinstance(book["collector"], dict):
-            cid = book["collector"]["id"]
-        else:
-            cid = book["collector"].id
-        if not self.current_user.can_edit() or not (self.is_admin() or self.is_book_owner(bid, cid)):
+        if not self.current_user.can_edit() or not (
+            self.is_admin() or self.is_book_owner(bid, self.user_id())
+        ):
             return {"err": "permission", "msg": _("无权操作")}
 
         data = tornado.escape.json_decode(self.request.body)
@@ -2360,14 +2462,10 @@ class BookDelete(BaseHandler):
         book = await self.get_book_async(bid)
         bid = book["id"]
 
-        if isinstance(book["collector"], dict):
-            cid = book["collector"]["id"]
-        else:
-            cid = book["collector"].id
-        if not self.current_user.can_edit() or not (self.is_admin() or self.is_book_owner(bid, cid)):
-            return {"err": "permission", "msg": _("无权操作")}
-
-        if not self.current_user.can_delete() or not (self.is_admin() or self.is_book_owner(bid, cid)):
+        # 删除由 can_delete 单独授权：支持「可删除但不可编辑」的权限组合
+        if not self.current_user.can_delete() or not (
+            self.is_admin() or self.is_book_owner(bid, self.user_id())
+        ):
             return {"err": "permission", "msg": _("无权操作")}
 
         if bid in BookDelete._deleting:
@@ -2391,14 +2489,10 @@ class BookDeleteFormat(BaseHandler):
             return {"err": "params.book.invalid", "msg": _("书籍已不存在")}
         bid = book["id"]
 
-        if isinstance(book["collector"], dict):
-            cid = book["collector"]["id"]
-        else:
-            cid = book["collector"].id
-        if not self.current_user.can_edit() or not (self.is_admin() or self.is_book_owner(bid, cid)):
-            return {"err": "permission", "msg": _("无权操作")}
-
-        if not self.current_user.can_delete() or not (self.is_admin() or self.is_book_owner(bid, cid)):
+        # 删除格式同样只由 can_delete 授权，不要求编辑权限
+        if not self.current_user.can_delete() or not (
+            self.is_admin() or self.is_book_owner(bid, self.user_id())
+        ):
             return {"err": "permission", "msg": _("无权操作")}
 
         try:
@@ -2686,6 +2780,8 @@ class SearchBook(ListHandler):
         "pubdate", "published", "publisher", "rating", "series", "series_index", "series_sort", "size", "tag", "tags", "template", "timestamp", "title", "title_sort", "uuid", "vl", "py",
     }
     CALIBRE_EXPR_RE = re.compile(r"(?:^|[\s(])(#?[A-Za-z_][A-Za-z0-9_]*):", re.UNICODE)
+    CUSTOM_EXACT_RE = re.compile(r"^#([A-Za-z_][A-Za-z0-9_]*):=(?!=)(.*)$", re.UNICODE)
+    COMPOUND_EXPR_RE = re.compile(r"#?[A-Za-z_][A-Za-z0-9_]*:|\b(?:AND|OR|NOT)\b", re.IGNORECASE)
     ISBN_RE = re.compile(r"^(?:97[89])?\d{9}[\dXx]$")
     # 组合条件搜索的参数 -> (Calibre 字段, 描述)
     FIELD_ARGS = (
@@ -2702,6 +2798,20 @@ class SearchBook(ListHandler):
             if key.startswith("#") or key.lower() in cls.CALIBRE_SEARCH_TERMS:
                 return True
         return False
+
+    @classmethod
+    def _normalize_custom_exact(cls, query):
+        """为单个自定义列精确匹配表达式中未加引号的值补引号，避免空格/& 被 Calibre 拆成多个条件。"""
+        if not query or '"' in query:
+            return query
+        match = cls.CUSTOM_EXACT_RE.match(query.strip())
+        if not match:
+            return query
+        value = match.group(2).strip()
+        needs_quoting = bool(re.search(r"[\s&]", value))
+        if not needs_quoting or cls.COMPOUND_EXPR_RE.search(value):
+            return query
+        return f"#{match.group(1)}:={cls._quote(value)}"
 
     @staticmethod
     def _quote(value):
@@ -2739,7 +2849,7 @@ class SearchBook(ListHandler):
         clauses, descs = [], []
         if name:
             if self._is_calibre_expr(name):
-                clauses.append("( " + name + " )")
+                clauses.append("( " + self._normalize_custom_exact(name) + " )")
             else:
                 clauses.append("(" + " OR ".join(self._quote(v) for v in self._variants(self._clear(name))) + ")")
             descs.append(name)
@@ -2840,6 +2950,7 @@ class SearchBook(ListHandler):
             name = book_title
         calibre_query = False
         title_name = name
+        name = self._normalize_custom_exact(name)
         for idx, key in enumerate(self.CALIBRE_KEYS):
             if name.startswith(key):
                 calibre_query = True
@@ -4040,16 +4151,10 @@ class BookRead(BaseHandler):
                 "is_ready": (fmt == 'epub')
             })
 
-        has_converted_pdf = False
         if 'fmt_docx' in book and 'fmt_pdf' not in book:
-            fpath = book.get("fmt_docx", None)
-            if fpath:
-                service = ConverterService()
-                if not service.is_book_converting(book):
-                    service.convert_and_save(self.user_id(), book, fpath, "pdf")
-                has_converted_pdf = True
+            return self.redirect("/book/%s?read=pdf" % book_id)
 
-        if "fmt_pdf" in book or has_converted_pdf:
+        if "fmt_pdf" in book:
             return self._redirect_pdf_reader(book)
 
         if 'fmt_djvu' in book:
@@ -4125,6 +4230,15 @@ class BookRead(BaseHandler):
             except (ValueError, json.JSONDecodeError):
                 data = {}
         fmt_arg = str(data.get("format") or self.get_argument("format", "")).lower()
+
+        if fmt_arg == "pdf" and book.get("fmt_docx") and not book.get("fmt_pdf"):
+            service = ConverterService()
+            if not service.is_book_converting(book):
+                logging.info(f"[READ]Convert book {bid} to pdf format, {book['fmt_docx']}")
+                service.convert_and_save(self.user_id(), book, book["fmt_docx"], "pdf")
+            else:
+                logging.info("[READ]One converting task is running.")
+            return {"err": "ok", "msg": _("正在执行转换任务，请稍候..."), "data": {"status": "converting"}}
 
         fpath = self._epub_conversion_source(book, fmt_arg)
         if not fpath:
@@ -4701,11 +4815,9 @@ class BookSperate(BaseHandler):
         if not book:
             return {"err": "params.book.invalid", "msg": _("书籍已不存在")}
 
-        if isinstance(book["collector"], dict):
-            cid = book["collector"]["id"]
-        else:
-            cid = book["collector"].id
-        if not self.current_user.can_edit() or not (self.is_admin() or self.is_book_owner(book_id, cid)):
+        if not self.current_user.can_edit() or not (
+            self.is_admin() or self.is_book_owner(book_id, self.user_id())
+        ):
             return {"err": "permission", "msg": _("无权操作")}
 
         try:
@@ -5072,6 +5184,7 @@ def routes():
         (r"/api/index/random", IndexRandom),
         (r"/api/index/new", IndexNew),
         (r"/api/index/social", IndexSocial),
+        (r"/api/index/home", IndexHome),
         (r"/api/homepage", HomepageConfig),
         (r"/api/search", SearchBook),
         (r"/api/recent", RecentBook),
@@ -5091,6 +5204,8 @@ def routes():
         (r"/api/book/([0-9]+)/delete", BookDelete),
         (r"/api/book/([0-9]+)/delete_format", BookDeleteFormat),
         (r"/api/book/([0-9]+)/edit", BookEdit),
+        (r"/api/book/([0-9]+)/associations", BookAssociations),
+        (r"/api/book/([0-9]+)/associations/save", BookAssociationsSave),
         (r"/api/book/download_quota", BookDownloadQuota),
         (r"/api/book/([0-9]+)/download_sign", BookDownloadSign),
         (r"/api/book/([0-9]+\..+)", BookDownload),
